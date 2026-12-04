@@ -1,0 +1,800 @@
+//! The S3 operations, independent of the HTTP library.
+//!
+//! Anything a request asks for that is not implemented is answered with
+//! `NotImplemented`; silently ignoring it could lose data or weaken a guarantee.
+
+use crate::auth::{self, Credentials, Signed};
+use crate::body::{self, Expect, Payload};
+use crate::error::{Result, S3Error};
+use crate::store::{Entry, MAX_OBJECT, Store};
+use crate::util::{base64_decode, hex, http_date, iso8601, now_ms, percent_decode, uri_encode};
+use crate::xml::Xml;
+use std::fs::File;
+use std::io::{BufRead, Read};
+
+const MAX_XML_BODY: u64 = 2 * 1024 * 1024;
+const MAX_KEY: usize = 1024;
+const MAX_USER_METADATA: usize = 2048;
+const MAX_KEYS: usize = 1000;
+const STORED_HEADERS: [&str; 6] = [
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-type",
+    "expires",
+];
+
+pub struct Service {
+    pub store: Store,
+    pub credentials: Credentials,
+}
+
+pub struct Request {
+    pub method: String,
+    /// As received: still percent-encoded.
+    pub path: String,
+    pub query: String,
+    /// Names in lower case.
+    pub headers: Vec<(String, String)>,
+}
+
+pub enum Content {
+    Empty,
+    Bytes(Vec<u8>),
+    /// `size` bytes from the current position of the file.
+    File(File, u64),
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub content: Content,
+}
+
+impl Response {
+    fn new(status: u16) -> Response {
+        Response {
+            status,
+            headers: Vec::new(),
+            content: Content::Empty,
+        }
+    }
+    fn header(mut self, name: &str, value: impl Into<String>) -> Response {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+    fn xml(status: u16, body: String) -> Response {
+        let mut r = Response::new(status).header("content-type", "application/xml");
+        r.content = Content::Bytes(body.into_bytes());
+        r
+    }
+}
+
+struct Query(Vec<(Vec<u8>, Vec<u8>)>);
+
+impl Query {
+    fn parse(raw: &str) -> Result<Query> {
+        let decode = |s| percent_decode(s).ok_or_else(|| S3Error::invalid_argument("Bad query"));
+        raw.split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                Ok((decode(k)?, decode(v)?))
+            })
+            .collect::<Result<_>>()
+            .map(Query)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == name.as_bytes())
+    }
+
+    fn get(&self, name: &str) -> Result<Option<&str>> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == name.as_bytes())
+            .map(|(_, v)| {
+                std::str::from_utf8(v)
+                    .map_err(|_| S3Error::invalid_argument("Query value is not UTF-8"))
+            })
+            .transpose()
+    }
+
+    /// Refuses parameters the operation does not understand.
+    fn only(&self, allowed: &[&str]) -> Result<()> {
+        // `x-id` is added by AWS SDKs and carries no meaning.
+        match self
+            .0
+            .iter()
+            .find(|(k, _)| k != b"x-id" && !allowed.iter().any(|a| k == a.as_bytes()))
+        {
+            None => Ok(()),
+            Some((k, _)) if k.starts_with(b"X-Amz-") => Err(S3Error::not_implemented(
+                "Presigned URLs are not implemented",
+            )),
+            Some((k, _)) => Err(S3Error::not_implemented(format!(
+                "Query parameter {} is not implemented here",
+                String::from_utf8_lossy(k)
+            ))),
+        }
+    }
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn refuse_unsupported(&self) -> Result<()> {
+        for (name, value) in &self.headers {
+            let unsupported = match name.as_str() {
+                "range"
+                | "if-match"
+                | "if-none-match"
+                | "if-modified-since"
+                | "if-unmodified-since"
+                | "x-amz-copy-source"
+                | "x-amz-tagging"
+                | "x-amz-website-redirect-location"
+                | "x-amz-expected-bucket-owner"
+                | "x-amz-write-offset-bytes" => true,
+                "x-amz-acl" => value != "private",
+                "x-amz-storage-class" => value != "STANDARD",
+                "x-amz-bucket-object-lock-enabled" => !value.eq_ignore_ascii_case("false"),
+                "x-amz-trailer" => !value.eq_ignore_ascii_case("x-amz-checksum-crc32"),
+                "x-amz-checksum-mode" | "x-amz-checksum-algorithm" | "x-amz-checksum-crc32" => {
+                    false
+                }
+                n => [
+                    "x-amz-checksum-",
+                    "x-amz-server-side-encryption",
+                    "x-amz-object-lock-",
+                    "x-amz-grant-",
+                    "x-amz-if-",
+                ]
+                .iter()
+                .any(|p| n.starts_with(p)),
+            };
+            if unsupported {
+                return Err(S3Error::not_implemented(format!(
+                    "Header {name} is not implemented"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Service {
+    pub fn handle<R: BufRead>(&self, request: &Request, body: R) -> Response {
+        let mut id = [0u8; 8];
+        let _ = getrandom::fill(&mut id);
+        let id = hex(&id);
+        let mut response = self.route(request, body).unwrap_or_else(|e| {
+            if request.method == "HEAD" {
+                return Response::new(e.status);
+            }
+            let xml = Xml::new().bare("Error", |x| {
+                x.text("Code", e.code);
+                x.text("Message", &e.message);
+                x.text("Resource", &request.path);
+                x.text("RequestId", &id);
+            });
+            Response::xml(e.status, xml)
+        });
+        response = response.header("x-amz-request-id", id);
+        response.header("server", "girnel")
+    }
+
+    fn route<R: BufRead>(&self, request: &Request, body: R) -> Result<Response> {
+        let path = percent_decode(&request.path)
+            .ok_or_else(|| S3Error::new(400, "InvalidURI", "Bad percent-encoding"))?;
+        let query = Query::parse(&request.query)?;
+        if query.has("X-Amz-Algorithm") {
+            return Err(S3Error::not_implemented(
+                "Presigned URLs are not implemented",
+            ));
+        }
+        let signed = Signed {
+            method: &request.method,
+            path: &path,
+            query: &query.0,
+            headers: &request.headers,
+        };
+        let context = auth::verify(&signed, &self.credentials, (now_ms() / 1000) as i64)?;
+        request.refuse_unsupported()?;
+
+        let payload = || -> Result<Payload<R>> {
+            let declared = request.header("x-amz-content-sha256").unwrap_or_default();
+            let mode = body::mode(declared, &context)?;
+            let chunked = matches!(mode, body::Mode::Chunked { .. });
+            let length_header = if chunked {
+                "x-amz-decoded-content-length"
+            } else {
+                "content-length"
+            };
+            let length = request
+                .header(length_header)
+                .map(|v| {
+                    v.parse::<u64>()
+                        .map_err(|_| S3Error::invalid_argument("Bad content length"))
+                })
+                .transpose()?;
+            if chunked && length.is_none() {
+                return Err(S3Error::new(
+                    411,
+                    "MissingContentLength",
+                    "x-amz-decoded-content-length is required",
+                ));
+            }
+            let md5 = request
+                .header("content-md5")
+                .map(|v| {
+                    base64_decode(v)
+                        .and_then(|d| <[u8; 16]>::try_from(d).ok())
+                        .ok_or_else(|| {
+                            S3Error::new(400, "InvalidDigest", "Content-MD5 is not valid")
+                        })
+                })
+                .transpose()?;
+            let expect = Expect {
+                length,
+                md5,
+                crc32: request.header("x-amz-checksum-crc32").map(str::to_string),
+                crc32_trailer: request.header("x-amz-trailer").is_some(),
+            };
+            Ok(Payload::new(body, mode, expect))
+        };
+
+        let path = String::from_utf8(path)
+            .map_err(|_| S3Error::new(400, "InvalidURI", "The path is not UTF-8"))?;
+        let rest = path
+            .strip_prefix('/')
+            .ok_or_else(|| S3Error::new(400, "InvalidURI", "The path must start with /"))?;
+        let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
+        let method = request.method.as_str();
+        if bucket.is_empty() {
+            if !key.is_empty() || method != "GET" {
+                return Err(method_not_allowed());
+            }
+            query.only(&[])?;
+            return Ok(self.list_buckets());
+        }
+        if key.is_empty() {
+            return self.bucket(method, bucket, &query, payload);
+        }
+        if key.len() > MAX_KEY {
+            return Err(S3Error::new(400, "KeyTooLongError", "Your key is too long"));
+        }
+        self.object(request, bucket, key, &query, payload)
+    }
+
+    fn bucket<R: BufRead>(
+        &self,
+        method: &str,
+        bucket: &str,
+        query: &Query,
+        payload: impl FnOnce() -> Result<Payload<R>>,
+    ) -> Result<Response> {
+        match method {
+            "PUT" => {
+                query.only(&[])?;
+                // The only content is a region constraint, which has no effect.
+                read_small(payload()?)?;
+                match self.store.create_bucket(bucket) {
+                    // As in the us-east-1 region: creating your own bucket
+                    // again succeeds and changes nothing.
+                    Err(e) if e.code == "BucketAlreadyOwnedByYou" => {}
+                    other => other?,
+                }
+                Ok(Response::new(200).header("location", format!("/{bucket}")))
+            }
+            "DELETE" => {
+                query.only(&[])?;
+                self.store.delete_bucket(bucket)?;
+                Ok(Response::new(204))
+            }
+            "HEAD" => {
+                query.only(&[])?;
+                self.require(bucket)?;
+                Ok(Response::new(200))
+            }
+            "GET" if query.has("location") => {
+                query.only(&["location"])?;
+                self.require(bucket)?;
+                Ok(Response::xml(
+                    200,
+                    Xml::new().root("LocationConstraint", |_| {}),
+                ))
+            }
+            "GET" if query.has("versioning") => {
+                query.only(&["versioning"])?;
+                self.require(bucket)?;
+                // Empty: versioning has never been enabled.
+                Ok(Response::xml(
+                    200,
+                    Xml::new().root("VersioningConfiguration", |_| {}),
+                ))
+            }
+            "GET" if query.has("versions") => self.list_versions(bucket, query),
+            "GET" => self.list_objects(bucket, query),
+            "POST" if query.has("delete") => {
+                query.only(&["delete"])?;
+                self.require(bucket)?;
+                self.delete_objects(bucket, &read_small(payload()?)?)
+            }
+            "POST" => Err(S3Error::not_implemented("This POST is not implemented")),
+            _ => Err(method_not_allowed()),
+        }
+    }
+
+    fn object<R: BufRead>(
+        &self,
+        request: &Request,
+        bucket: &str,
+        key: &str,
+        query: &Query,
+        payload: impl FnOnce() -> Result<Payload<R>>,
+    ) -> Result<Response> {
+        match request.method.as_str() {
+            "PUT" => {
+                query.only(&[])?;
+                let headers = stored_headers(request)?;
+                let mut payload = payload()?;
+                if request
+                    .header("content-length")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_none()
+                {
+                    return Err(S3Error::new(
+                        411,
+                        "MissingContentLength",
+                        "Content-Length is required",
+                    ));
+                }
+                if request
+                    .header("content-length")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|n| n > MAX_OBJECT + MAX_OBJECT / 16)
+                {
+                    return Err(S3Error::new(400, "EntityTooLarge", "Object too large"));
+                }
+                let (meta, digests) = self.store.put(bucket, key, headers, &mut payload)?;
+                let mut r = Response::new(200).header("etag", meta.etag());
+                if request.header("x-amz-checksum-crc32").is_some()
+                    || request.header("x-amz-trailer").is_some()
+                {
+                    r = r.header("x-amz-checksum-crc32", base64_encode_u32(digests.crc32));
+                }
+                Ok(r)
+            }
+            "GET" | "HEAD" => {
+                version_is_null(query)?;
+                let (meta, file) = self.store.get(bucket, key)?;
+                let mut r = Response::new(200)
+                    .header("etag", meta.etag())
+                    .header("last-modified", http_date(meta.modified))
+                    .header("content-length", meta.size.to_string());
+                r.headers.extend(meta.headers.iter().cloned());
+                if request.method == "GET" {
+                    r.content = Content::File(file, meta.size);
+                }
+                Ok(r)
+            }
+            "DELETE" => {
+                version_is_null(query)?;
+                self.store.delete(bucket, key)?;
+                Ok(Response::new(204))
+            }
+            "POST" => Err(S3Error::not_implemented(
+                "Multipart upload is not implemented",
+            )),
+            _ => Err(method_not_allowed()),
+        }
+    }
+
+    fn require(&self, bucket: &str) -> Result<()> {
+        if self.store.has_bucket(bucket) {
+            Ok(())
+        } else {
+            Err(S3Error::no_such_bucket())
+        }
+    }
+
+    fn owner(&self, x: &mut Xml) {
+        x.element("Owner", |x| {
+            x.text("ID", &self.credentials.access_key);
+            x.text("DisplayName", &self.credentials.access_key);
+        });
+    }
+
+    fn list_buckets(&self) -> Response {
+        let buckets = self.store.list_buckets();
+        let xml = Xml::new().root("ListAllMyBucketsResult", |x| {
+            self.owner(x);
+            x.element("Buckets", |x| {
+                for (name, created) in &buckets {
+                    x.element("Bucket", |x| {
+                        x.text("Name", name);
+                        x.text("CreationDate", &iso8601(*created));
+                    });
+                }
+            });
+        });
+        Response::xml(200, xml)
+    }
+
+    fn list_objects(&self, bucket: &str, query: &Query) -> Result<Response> {
+        let v2 = match query.get("list-type")? {
+            None => false,
+            Some("2") => true,
+            Some(_) => return Err(S3Error::invalid_argument("Unknown list-type")),
+        };
+        if v2 {
+            query.only(&[
+                "list-type",
+                "prefix",
+                "delimiter",
+                "max-keys",
+                "continuation-token",
+                "start-after",
+                "encoding-type",
+                "fetch-owner",
+            ])?;
+        } else {
+            query.only(&["prefix", "delimiter", "max-keys", "marker", "encoding-type"])?;
+        }
+        let page = Page::parse(query)?;
+        let token = query.get("continuation-token")?;
+        let after = match token {
+            Some(t) => {
+                unhex(t).ok_or_else(|| S3Error::invalid_argument("Invalid continuation token"))?
+            }
+            None => query
+                .get(if v2 { "start-after" } else { "marker" })?
+                .unwrap_or("")
+                .to_string(),
+        };
+        let list = self.store.list(bucket, page.prefix, &after, page.max)?;
+        let fetch_owner = !v2 || query.get("fetch-owner")? == Some("true");
+        let start_after = query.get("start-after")?;
+        let xml = Xml::new().root("ListBucketResult", |x| {
+            x.text("Name", bucket);
+            x.text("Prefix", &page.encode(page.prefix));
+            x.text("MaxKeys", &page.max.to_string());
+            x.text("IsTruncated", &list.truncated.to_string());
+            if page.url {
+                x.text("EncodingType", "url");
+            }
+            if v2 {
+                x.text("KeyCount", &list.objects.len().to_string());
+                if let Some(t) = token {
+                    x.text("ContinuationToken", t);
+                }
+                if let Some(s) = start_after {
+                    x.text("StartAfter", &page.encode(s));
+                }
+            } else {
+                x.text("Marker", &page.encode(&after));
+            }
+            if list.truncated
+                && let Some((last, _)) = list.objects.last()
+            {
+                if v2 {
+                    x.text("NextContinuationToken", &hex(last.as_bytes()));
+                } else {
+                    x.text("NextMarker", &page.encode(last));
+                }
+            }
+            for (key, entry) in &list.objects {
+                x.element("Contents", |x| {
+                    x.text("Key", &page.encode(key));
+                    describe(x, entry);
+                    if fetch_owner {
+                        self.owner(x);
+                    }
+                });
+            }
+        });
+        Ok(Response::xml(200, xml))
+    }
+
+    /// Without versioning every object is its own single version, `null`.
+    fn list_versions(&self, bucket: &str, query: &Query) -> Result<Response> {
+        query.only(&[
+            "versions",
+            "prefix",
+            "delimiter",
+            "max-keys",
+            "key-marker",
+            "version-id-marker",
+            "encoding-type",
+        ])?;
+        if !matches!(query.get("version-id-marker")?, None | Some("" | "null")) {
+            return Err(S3Error::invalid_argument("Unknown version id"));
+        }
+        let page = Page::parse(query)?;
+        let after = query.get("key-marker")?.unwrap_or("");
+        let list = self.store.list(bucket, page.prefix, after, page.max)?;
+        let xml = Xml::new().root("ListVersionsResult", |x| {
+            x.text("Name", bucket);
+            x.text("Prefix", &page.encode(page.prefix));
+            x.text("KeyMarker", &page.encode(after));
+            x.text("MaxKeys", &page.max.to_string());
+            x.text("IsTruncated", &list.truncated.to_string());
+            if page.url {
+                x.text("EncodingType", "url");
+            }
+            if list.truncated
+                && let Some((last, _)) = list.objects.last()
+            {
+                x.text("NextKeyMarker", &page.encode(last));
+                x.text("NextVersionIdMarker", "null");
+            }
+            for (key, entry) in &list.objects {
+                x.element("Version", |x| {
+                    x.text("Key", &page.encode(key));
+                    x.text("VersionId", "null");
+                    x.text("IsLatest", "true");
+                    describe(x, entry);
+                    self.owner(x);
+                });
+            }
+        });
+        Ok(Response::xml(200, xml))
+    }
+
+    fn delete_objects(&self, bucket: &str, body: &[u8]) -> Result<Response> {
+        let (keys, quiet) = parse_delete(body)?;
+        let results: Vec<(String, Option<String>, Result<()>)> = keys
+            .into_iter()
+            .map(|(key, version)| {
+                let result = match version.as_deref() {
+                    None | Some("null") => self.store.delete(bucket, &key),
+                    Some(_) => Err(S3Error::new(404, "NoSuchVersion", "Unknown version id")),
+                };
+                (key, version, result)
+            })
+            .collect();
+        let xml = Xml::new().root("DeleteResult", |x| {
+            for (key, version, result) in &results {
+                let entry = |x: &mut Xml| {
+                    x.text("Key", key);
+                    if let Some(v) = version {
+                        x.text("VersionId", v);
+                    }
+                };
+                match result {
+                    Ok(()) if quiet => {}
+                    Ok(()) => x.element("Deleted", entry),
+                    Err(e) => x.element("Error", |x| {
+                        entry(x);
+                        x.text("Code", e.code);
+                        x.text("Message", &e.message);
+                    }),
+                }
+            }
+        });
+        Ok(Response::xml(200, xml))
+    }
+}
+
+type Deletion = (String, Option<String>);
+
+fn parse_delete(body: &[u8]) -> Result<(Vec<Deletion>, bool)> {
+    let text = std::str::from_utf8(body).map_err(|_| S3Error::malformed_xml())?;
+    let document = roxmltree::Document::parse(text).map_err(|_| S3Error::malformed_xml())?;
+    let root = document.root_element();
+    if root.tag_name().name() != "Delete" {
+        return Err(S3Error::malformed_xml());
+    }
+    let (mut keys, mut quiet) = (Vec::new(), false);
+    for node in root.children().filter(|n| n.is_element()) {
+        match node.tag_name().name() {
+            "Quiet" => quiet = node.text() == Some("true"),
+            "Object" => {
+                let (mut key, mut version) = (None, None);
+                for field in node.children().filter(|n| n.is_element()) {
+                    let value = field.text().unwrap_or("").to_string();
+                    match field.tag_name().name() {
+                        "Key" => key = Some(value),
+                        "VersionId" => version = Some(value),
+                        // Conditions on a deletion must not be ignored.
+                        _ => {
+                            return Err(S3Error::not_implemented(
+                                "Conditional deletion is not implemented",
+                            ));
+                        }
+                    }
+                }
+                keys.push((
+                    key.filter(|k| !k.is_empty())
+                        .ok_or_else(S3Error::malformed_xml)?,
+                    version,
+                ));
+            }
+            _ => return Err(S3Error::malformed_xml()),
+        }
+    }
+    if keys.is_empty() || keys.len() > MAX_KEYS {
+        return Err(S3Error::malformed_xml());
+    }
+    Ok((keys, quiet))
+}
+
+struct Page<'a> {
+    prefix: &'a str,
+    max: usize,
+    url: bool,
+}
+
+impl<'a> Page<'a> {
+    fn parse(query: &'a Query) -> Result<Page<'a>> {
+        if query.get("delimiter")?.is_some_and(|d| !d.is_empty()) {
+            return Err(S3Error::not_implemented(
+                "Listing with a delimiter is not implemented",
+            ));
+        }
+        let max = match query.get("max-keys")? {
+            None => MAX_KEYS,
+            Some(v) => v
+                .parse::<u32>()
+                .map_err(|_| S3Error::invalid_argument("max-keys must be a number"))?
+                as usize,
+        };
+        let url = match query.get("encoding-type")? {
+            None => false,
+            Some("url") => true,
+            Some(_) => return Err(S3Error::invalid_argument("Unknown encoding-type")),
+        };
+        Ok(Page {
+            prefix: query.get("prefix")?.unwrap_or(""),
+            max: max.min(MAX_KEYS),
+            url,
+        })
+    }
+
+    fn encode(&self, s: &str) -> String {
+        if self.url {
+            uri_encode(s.as_bytes(), true)
+        } else {
+            s.to_string()
+        }
+    }
+}
+
+fn describe(x: &mut Xml, entry: &Entry) {
+    x.text("LastModified", &iso8601(entry.modified));
+    x.text("ETag", &format!("\"{}\"", hex(&entry.md5)));
+    x.text("Size", &entry.size.to_string());
+    x.text("StorageClass", "STANDARD");
+}
+
+fn method_not_allowed() -> S3Error {
+    S3Error::new(405, "MethodNotAllowed", "The method is not allowed here")
+}
+
+fn version_is_null(query: &Query) -> Result<()> {
+    query.only(&["versionId"])?;
+    match query.get("versionId")? {
+        None | Some("null") => Ok(()),
+        Some(_) => Err(S3Error::new(404, "NoSuchVersion", "Unknown version id")),
+    }
+}
+
+fn read_small<R: BufRead>(mut payload: Payload<R>) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    (&mut payload)
+        .take(MAX_XML_BODY + 1)
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_XML_BODY {
+        return Err(S3Error::new(
+            400,
+            "MaxMessageLengthExceeded",
+            "The request body is too large",
+        ));
+    }
+    Ok(out)
+}
+
+fn stored_headers(request: &Request) -> Result<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut user = 0;
+    for (name, value) in &request.headers {
+        let mut value = value.clone();
+        if name == "content-encoding" && value.contains("aws-chunked") {
+            // `aws-chunked` describes the transfer, not the object.
+            value = value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "aws-chunked")
+                .collect::<Vec<_>>()
+                .join(",");
+            if value.is_empty() {
+                continue;
+            }
+        } else if name.starts_with("x-amz-meta-") {
+            user += name.len() - "x-amz-meta-".len() + value.len();
+        } else if !STORED_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        match out.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) => {
+                v.push(',');
+                v.push_str(&value);
+            }
+            None => out.push((name.clone(), value)),
+        }
+    }
+    if user > MAX_USER_METADATA {
+        return Err(S3Error::new(
+            400,
+            "MetadataTooLarge",
+            "User metadata is too large",
+        ));
+    }
+    if !out.iter().any(|(n, _)| n == "content-type") {
+        out.push(("content-type".into(), "binary/octet-stream".into()));
+    }
+    Ok(out)
+}
+
+fn base64_encode_u32(v: u32) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // Four bytes: 32 bits padded to 36, six characters and two `=`.
+    let wide = u64::from(v) << 4;
+    let mut s: String = (0..6)
+        .map(|i| T[((wide >> (30 - 6 * i)) & 63) as usize] as char)
+        .collect();
+    s.push_str("==");
+    s
+}
+
+fn unhex(s: &str) -> Option<String> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_encoding_round_trips() {
+        for v in [0, 1, 0x3610_a686, u32::MAX] {
+            assert_eq!(
+                base64_decode(&base64_encode_u32(v)),
+                Some(v.to_be_bytes().to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn delete_documents() {
+        let (keys, quiet) = parse_delete(
+            b"<Delete><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>",
+        )
+        .unwrap();
+        assert_eq!((keys[0].0.as_str(), quiet), ("a&b", true));
+        let deep = format!(
+            "<Delete>{}{}</Delete>",
+            "<a>".repeat(200_000),
+            "</a>".repeat(200_000)
+        );
+        // On a thread with the stack size of a worker: must not overflow.
+        std::thread::spawn(move || assert!(parse_delete(deep.as_bytes()).is_err()))
+            .join()
+            .unwrap();
+        assert!(parse_delete(b"<!DOCTYPE x []><Delete/>").is_err());
+    }
+}

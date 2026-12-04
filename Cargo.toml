@@ -1,0 +1,22 @@
+[package]
+name = "girnel"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "A single-node S3-compatible object store"
+
+[dependencies]
+crc32fast = "1.5.6"
+getrandom = "0.3"
+hmac = "0.12"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+md-5 = "0.10"
+roxmltree = "0.21.2"
+sha2 = "0.10"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
+
+[profile.release]
+debug = 1

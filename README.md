@@ -1,0 +1,56 @@
+# Girnel
+
+A single-node S3-compatible object store in Rust. **Early: do not keep data in it
+that you cannot lose.**
+
+    cargo build --release
+    target/release/girnel serve ./data          # http://127.0.0.1:9000
+
+Credentials are generated on first start into `data/credentials`, or taken from
+`GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY`. Requests use path-style addressing
+(`http://host:port/bucket/key`). There is no TLS; keep it on localhost or put a
+TLS proxy in front.
+
+## What works
+
+- Signature Version 4 in the `Authorization` header, including `aws-chunked`
+  bodies; `x-amz-content-sha256`, `Content-MD5` and CRC32 checksums are checked.
+- Buckets: create, delete, head, list.
+- Objects: put (up to 5 GiB), get, head, delete, batch delete, user metadata.
+- Listing with prefix and paging (V1, V2, and versions of an unversioned bucket).
+
+Not yet: delimiters in listings, multipart upload, ranges, copy, conditional
+requests, presigned URLs, versioning, object lock, lifecycle, ACLs, policies,
+encryption. A request that asks for one of these gets `501 NotImplemented`
+rather than being half obeyed. Large uploads by SDK "transfer managers" use
+multipart and therefore fail for now.
+
+## Storage
+
+Each object is one file holding its data and metadata, written aside, flushed,
+and renamed into place before the request is answered. There is no separate
+metadata database; the key index is rebuilt from the files at start. Keys are
+hashed into file names, so `a` and `a/b` can both exist. Data checksums are
+stored but not yet re-verified on reads.
+
+## Tests
+
+    cargo test                                  # includes AWS's documented signature examples
+    python3 tools/sdk-test.py target/release/girnel      # needs boto3
+    python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100
+
+The last one runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
+of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
+the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
+`test_s3.py`, 116 pass today; the names are in `tools/s3tests-passing.txt`, and
+losing one of them is an error. Most of the rest exercise features listed above
+as missing.
+
+Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
+
+## License
+
+Copyright TEBEKNET LLC. Available under the GNU Affero General Public License v3
+(see `LICENSE`), or under a commercial license: company@tebek.net.
+Outside contributions are not accepted yet, while the contribution terms are
+undecided.
