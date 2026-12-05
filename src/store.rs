@@ -17,9 +17,10 @@
 //! An object file is the data followed by its metadata and a fixed footer, so
 //! data and metadata appear together in one rename. There is no separate
 //! database: the key index is rebuilt from the object files at start.
-//! Everything is flushed before a request is answered.
+//! Everything is flushed before a request is answered (see `flush`).
 
 mod condition;
+mod flush;
 mod lifecycle;
 mod lock;
 mod multipart;
@@ -272,13 +273,13 @@ pub struct Store {
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    flush::durable(&File::open(path)?)
 }
 
 fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(data)?;
-    f.sync_all()
+    flush::durable(&f)
 }
 
 /// A file under `tmp/` that is removed unless it was renamed away.
@@ -696,7 +697,7 @@ fn seal(file: &mut File, meta: &Meta) -> Result<()> {
     file.write_all(&(raw.len() as u32).to_le_bytes())?;
     file.write_all(&sha256(&raw))?;
     file.write_all(MAGIC)?;
-    file.sync_all()?;
+    flush::durable(file)?;
     Ok(())
 }
 

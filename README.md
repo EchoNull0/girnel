@@ -81,7 +81,10 @@ deletes data early; do not use it on data you want.
 ## Storage
 
 Each object, and each version of one, is a file holding its data and metadata,
-written aside, flushed, and renamed into place before the request is answered. There is no separate
+written aside, flushed, and renamed into place before the request is answered. On macOS, requests
+that arrive together share one full flush of the drive, after each has handed its own data to the
+drive with `fsync`; fcntl(2) states that a full flush persists what was `fsync`ed before on the same
+device. If a shared flush fails, every later write is refused until the server is restarted. There is no separate
 metadata database; the key index is rebuilt from the files at start. Keys are
 hashed into file names, so `a` and `a/b` can both exist.
 

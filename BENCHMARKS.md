@@ -44,8 +44,8 @@ One round of 10 seconds, writes, Girnel before the SHA-256 change.
 | 4 KiB | 164 | 165 | 6156 |
 | 1 MiB | 128 | 168 | 1469 |
 
-Flushing costs most of the write speed on macOS. Girnel is behind on 1 MiB
-writes here.
+Flushing costs most of the write speed on macOS. Girnel was behind on 1 MiB
+writes here; see shared flushes below.
 
 ## Memory
 
@@ -64,9 +64,34 @@ the SHA instructions of 64-bit ARM unless its `asm` feature is on. Girnel alone,
 | writes | 131 MiB/s | 132 MiB/s |
 | processor time of the write run | 24.3 s | 14.9 s |
 
+## What it changed: shared flushes (macOS)
+
+On macOS the full flush (`F_FULLFSYNC`) that Girnel asks for empties the whole
+cache of the drive. Requests that arrive together now share one: each hands its
+file to the drive with `fsync`, then waits for a full flush begun after that.
+fcntl(2) states that data `fsync`ed before on the same device is persisted when
+the call returns. This was not, and here could not be, tested by cutting power.
+
+Writes, 16 concurrent requests, two rounds of 15 seconds, objects/s. Versity GW
+ran once, in the same session.
+
+| external disk | before | after | Versity GW `--fsync` |
+|---|---|---|---|
+| 4 KiB | 42, 40 | 134, 147 | 33 |
+| 1 MiB | 17.5, 18.8 | 27.3, 29.8 | 16.3 |
+
+| internal SSD | before | after | Versity GW `--fsync` |
+|---|---|---|---|
+| 4 KiB | 166, 168 | 312, 318 | 175 |
+| 1 MiB | 132, 131 | 211, 188 | 171 |
+
+A single request at a time still pays one flush for its file and one for the
+directory. Linux is unchanged: there `fsync` is left to the file system.
+
 ## Open
 
-- Writes of small objects stay near the rate of single flushes. Sharing one
-  flush among concurrent requests may help; not yet tried.
+- Renames happen one at a time under one lock. A small program outside Girnel
+  suggests this limits small writes on the internal SSD while a flush is under
+  way; not yet changed.
 - Not measured: Linux, a network between client and server, many objects,
   listing, long runs, power loss.
