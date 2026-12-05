@@ -134,6 +134,9 @@ Known limits:
   before its signature is checked, have 30 seconds to arrive; a request body may
   not pause for more than 60 seconds, nor an answer go untaken for more than 5
   minutes. Nothing else limits what one client can take up.
+- A client that resets its connection in the middle of an upload may keep its
+  place, and the room its unfinished upload takes, until those 60 seconds are
+  over: on macOS a reset sent with much data in flight does not always arrive.
 - What is left of a body after the answer, of a refused upload for instance, is
   read and thrown away for up to 256 MiB and 30 seconds, so that the client can
   read the answer. Beyond that the connection is closed, and Firefox and Safari
@@ -171,6 +174,7 @@ test found this.
     python3 tools/browser-test.py target/release/girnel  # a page in Chromium, Firefox, WebKit; needs boto3, playwright
     python3 tools/fuzz-test.py target/release/girnel     # 20000 damaged requests; no panic, no 5xx but 501
     python3 tools/full-disk-test.py target/release/girnel  # writes that fail for lack of room; needs boto3
+    python3 tools/soak-test.py target/release/girnel 30  # minutes of mixed work; memory, open files, leftovers; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
 
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top

@@ -35,6 +35,22 @@ jobs:
           sudo mount -o loop "$RUNNER_TEMP/small.img" "$RUNNER_TEMP/small"
           sudo chown "$USER" "$RUNNER_TEMP/small"
           python tools/full-disk-test.py target/release/girnel --dir "$RUNNER_TEMP/small"
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - run: python -m pip install "boto3[crt]"
+      - run: python tools/soak-test.py target/release/girnel 6
+        timeout-minutes: 15
   upgrade:
     # Data directories written by earlier versions, opened by this one: the
     # first public version, and one from after the last new kind of file.
