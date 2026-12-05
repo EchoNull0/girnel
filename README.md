@@ -104,6 +104,9 @@ Known limits:
   unless a lifecycle rule says otherwise.
 - The on-disk format may still change without a migration.
 - One account, no TLS, the whole key index in memory.
+- When the disk is full, writes are refused and what was there stays readable and
+  deletable. This is tested on a small ext4 file system on Linux; on macOS only with
+  writes made to fail by a limit on file size.
 - Killing the server in the middle of writes is tested; resistance to power loss
   is not.
 
@@ -126,6 +129,7 @@ test found this.
     cargo test                                  # includes AWS's documented signature examples
     python3 tools/sdk-test.py target/release/girnel      # needs boto3; all checksums with boto3[crt]
     python3 tools/crash-test.py target/release/girnel    # kills a busy server 30 times; needs boto3
+    python3 tools/full-disk-test.py target/release/girnel  # writes that fail for lack of room; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
 
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
