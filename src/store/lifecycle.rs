@@ -380,6 +380,9 @@ impl Store {
             .collect();
         let mut done = Swept::default();
         for bucket in names {
+            if self.writable().is_err() {
+                break;
+            }
             self.sweep_objects(&bucket, now, &mut done);
             self.sweep_uploads(&bucket, now, &mut done);
         }
@@ -415,6 +418,9 @@ impl Store {
                 }
             }
             for (key, action) in found {
+                if self.writable().is_err() {
+                    return;
+                }
                 let id = match &action {
                     Action::Expire(_) => None,
                     Action::Remove(_, id) => Some(id.as_str()),

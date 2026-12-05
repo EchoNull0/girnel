@@ -11,16 +11,60 @@
 
 use std::fs::File;
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+/// Set by the first flush that fails, for as long as the process runs.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// For tests: how many more flushes succeed before one is made to fail.
+static FAIL_AFTER: AtomicI64 = AtomicI64::new(-1);
+
+/// Makes the flush after the next `successes` fail, once, as a drive might.
+pub fn fail_after(successes: u64) {
+    FAIL_AFTER.store(i64::try_from(successes).unwrap_or(-1), Ordering::SeqCst);
+}
+
+/// Whether every flush so far has succeeded. After one has not, nothing says
+/// which data was lost, and a later success would not bring it back (Linux
+/// reports a failed write-back to `fsync` once, then forgets), so nothing more
+/// may be changed until the process is restarted.
+pub fn healthy() -> io::Result<()> {
+    if FAILED.load(Ordering::SeqCst) {
+        Err(io::Error::other(
+            "an earlier flush to disk failed; restart after checking the disk",
+        ))
+    } else {
+        Ok(())
+    }
+}
 
 /// Returns once the data and metadata of `file` (or the entries of a
-/// directory) are on stable storage.
-#[cfg(not(target_os = "macos"))]
+/// directory) are on stable storage. Fails for good after any failure.
 pub fn durable(file: &File) -> io::Result<()> {
+    healthy()?;
+    let injected =
+        FAIL_AFTER.load(Ordering::SeqCst) >= 0 && FAIL_AFTER.fetch_sub(1, Ordering::SeqCst) == 0;
+    let result = if injected {
+        Err(io::Error::other("a flush failure made for a test"))
+    } else {
+        flush(file)
+    };
+    if let Err(e) = result {
+        FAILED.store(true, Ordering::SeqCst);
+        eprintln!("girnel: flush failed; refusing changes until restarted: {e}");
+        return Err(e);
+    }
+    // Another may have failed while this one ran.
+    healthy()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn flush(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
 #[cfg(target_os = "macos")]
-pub fn durable(file: &File) -> io::Result<()> {
+fn flush(file: &File) -> io::Result<()> {
     use std::collections::BTreeMap;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
@@ -142,7 +186,7 @@ mod group {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     use std::sync::{Barrier, mpsc};
     use std::thread;
     use std::time::Duration;

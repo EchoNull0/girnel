@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "usage: girnel serve DIR [--listen ADDRESS:PORT] [--test-lifecycle-day SECONDS]
+                    [--test-fail-flush N]
        girnel scrub DIR [--live]
 
 Serves the S3 API for the data directory DIR (default address 127.0.0.1:9000).
@@ -19,6 +20,9 @@ are generated once and kept in DIR/credentials.
 Lifecycle rules are applied every hour, the first time a minute after start.
 --test-lifecycle-day makes a day of the rules last that many seconds, so that
 they DELETE DATA early. It is for tests only.
+
+--test-fail-flush makes the flush to disk after the next N fail, as if the
+drive had; the server then refuses changes until restarted. For tests only.
 
 scrub reads and checks everything stored in DIR, changing nothing. It exits
 with status 1 if it finds damage. It refuses a directory that a server is using
@@ -87,7 +91,12 @@ fn sweeper(service: Arc<Service>, first: Duration, every: Duration) {
     });
 }
 
-fn run(dir: PathBuf, listen: String, test_day: Option<u64>) -> io::Result<()> {
+fn run(
+    dir: PathBuf,
+    listen: String,
+    test_day: Option<u64>,
+    test_flush: Option<u64>,
+) -> io::Result<()> {
     let mut store = Store::open(&dir)?;
     let (mut first, mut every) = (Duration::from_secs(60), Duration::from_secs(60 * 60));
     if let Some(seconds) = test_day {
@@ -95,6 +104,10 @@ fn run(dir: PathBuf, listen: String, test_day: Option<u64>) -> io::Result<()> {
         first = Duration::from_millis(seconds.saturating_mul(100).clamp(100, 60_000));
         every = first;
         eprintln!("girnel: TEST MODE: a lifecycle day lasts {seconds} seconds");
+    }
+    if let Some(successes) = test_flush {
+        store.fail_flush_after(successes);
+        eprintln!("girnel: TEST MODE: a flush will fail after {successes} succeed");
     }
     let service = Arc::new(Service {
         store,
@@ -153,12 +166,16 @@ fn main() -> ExitCode {
         ["serve", dir, ref options @ ..] => (dir, options),
         _ => return usage(),
     };
-    let (mut listen, mut test_day) = ("127.0.0.1:9000", None);
+    let (mut listen, mut test_day, mut test_flush) = ("127.0.0.1:9000", None, None);
     while let [name, value, rest @ ..] = options {
         match *name {
             "--listen" => listen = value,
             "--test-lifecycle-day" => match value.parse::<u64>() {
                 Ok(n) if n > 0 => test_day = Some(n),
+                _ => return usage(),
+            },
+            "--test-fail-flush" => match value.parse::<u64>() {
+                Ok(n) => test_flush = Some(n),
                 _ => return usage(),
             },
             _ => return usage(),
@@ -168,7 +185,7 @@ fn main() -> ExitCode {
     if !options.is_empty() {
         return usage();
     }
-    match run(dir.into(), listen.to_string(), test_day) {
+    match run(dir.into(), listen.to_string(), test_day, test_flush) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("girnel: {e}");

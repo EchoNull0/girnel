@@ -349,6 +349,21 @@ impl Store {
         })
     }
 
+    /// Fails if a flush to disk has failed since the process started. Nothing
+    /// may be changed then: what is on disk is no longer known.
+    pub fn writable(&self) -> Result<()> {
+        flush::healthy().map_err(|_| {
+            S3Error::internal(
+                "A flush to disk failed; changes are refused until the server is restarted",
+            )
+        })
+    }
+
+    /// For tests: the flush after the next `successes` fails.
+    pub fn fail_flush_after(&self, successes: u64) {
+        flush::fail_after(successes);
+    }
+
     /// Changes the length of a lifecycle day, for tests.
     pub fn set_clock(&mut self, clock: Clock) {
         self.clock = clock;

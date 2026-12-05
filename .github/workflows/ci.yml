@@ -24,6 +24,7 @@ jobs:
       - run: python tools/crash-test.py target/release/girnel 15
       - run: python tools/fuzz-test.py target/release/girnel 10000 1
       - run: python tools/full-disk-test.py target/release/girnel
+      - run: python tools/flush-failure-test.py target/release/girnel
       - name: full disk, for real
         if: runner.os == 'Linux'
         run: |

@@ -279,6 +279,11 @@ impl Service {
             let bucket = rest.split(|c| *c == b'/').next().unwrap_or_default();
             return self.preflight(request, &String::from_utf8_lossy(bucket));
         }
+        // Removing needs no flush before it takes effect, so changes are
+        // refused here rather than where they would flush.
+        if matches!(request.method.as_str(), "PUT" | "POST" | "DELETE") {
+            self.store.writable()?;
+        }
         let mut query = Query::parse(&request.query)?;
         // A form carries its own authority, in a signed policy.
         if request.method == "POST"
