@@ -55,6 +55,26 @@ def expect(code, call, **kwargs):
     raise AssertionError("expected %s, but the call succeeded" % code)
 
 
+def refusal_during_upload(server):
+    """A client that reads only after it has sent everything still gets the
+    refusal, and the connection stays good."""
+    c = socket.create_connection(("127.0.0.1", server.port), timeout=20)
+    try:
+        c.sendall(b"PUT /demo/refused HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n" % (32 << 20))
+        for _ in range(32):
+            c.sendall(bytes(1 << 20))
+        answers = http.client.HTTPResponse(c)
+        answers.begin()
+        assert answers.status == 403, answers.status
+        answers.read()
+        c.sendall(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        answers = http.client.HTTPResponse(c)
+        answers.begin()
+        assert answers.status == 403, answers.status
+    finally:
+        c.close()
+
+
 def delimited(s3):
     r = s3.list_objects_v2(Bucket="demo", Delimiter="/")
     prefixes = [p["Prefix"] for p in r["CommonPrefixes"]]
@@ -810,6 +830,7 @@ def main():
         s3.put_object(Bucket="demo", Key="empty", Body=b"")
         assert s3.get_object(Bucket="demo", Key="empty")["Body"].read() == b""
         early_answers(s3)
+        refusal_during_upload(server)
 
         expect("NoSuchKey", s3.get_object, Bucket="demo", Key="nothing")
         expect("404", s3.head_object, Bucket="demo", Key="nothing")

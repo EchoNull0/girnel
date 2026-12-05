@@ -1,5 +1,5 @@
 //! HTTP/1.1 on top of hyper. Each request is handled on a blocking thread, which
-//! pulls the body as it needs it; an unauthorized body is never read.
+//! pulls the body as it needs it; an unauthorized body is never kept.
 
 use crate::s3::{Content, Request, Service};
 use crate::store::Data;
@@ -26,6 +26,9 @@ const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an answer may wait for the client to take any of it. Generous,
 /// because a slow reader frees the send buffer only now and then.
 const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How much of a body that nothing asked for is still taken, and for how long.
+const LEFTOVER_BYTES: u64 = 256 << 20;
+const LEFTOVER_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_CHUNK: usize = 128 * 1024;
 
 /// A connection that fails when writing to it makes no progress for too long,
@@ -158,6 +161,24 @@ impl Read for BodyReader {
     }
 }
 
+/// Takes and throws away the rest of a body, while the answer goes out. Closing
+/// with unread data resets the connection, and some clients, Firefox and Safari
+/// among them, then lose an answer they had not read: a page sees only a network
+/// error where it was refused. Past the limits the connection is closed anyway.
+async fn discard(mut body: Incoming) {
+    let rest = async {
+        let mut left = LEFTOVER_BYTES;
+        while let Some(Ok(frame)) = body.frame().await {
+            let n = frame.data_ref().map_or(0, |d| d.len() as u64);
+            match left.checked_sub(n) {
+                Some(l) => left = l,
+                None => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(LEFTOVER_TIMEOUT, rest).await;
+}
+
 enum Reply {
     Bytes(Option<Bytes>),
     Stored(Data),
@@ -228,8 +249,13 @@ async fn respond(
         runtime: Handle::current(),
         pending: Bytes::new(),
     };
-    let result = tokio::task::spawn_blocking(move || service.handle(&request, reader)).await;
-    let Ok(response) = result else {
+    let result = tokio::task::spawn_blocking(move || {
+        let mut reader = reader;
+        let response = service.handle(&request, &mut reader);
+        (response, reader.body)
+    })
+    .await;
+    let Ok((response, body)) = result else {
         return plain(500);
     };
     let mut out = plain(response.status);
@@ -242,9 +268,14 @@ async fn respond(
         };
         out.headers_mut().append(name, value);
     }
-    if expects && (empty || !wanted.load(Ordering::Relaxed)) {
+    // A body that waits for a `100 Continue` that never went out stays unsent.
+    let unsent = expects && !wanted.load(Ordering::Relaxed);
+    if expects && (empty || unsent) {
         out.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    if !unsent && !body.is_end_stream() {
+        tokio::spawn(discard(body));
     }
     *out.body_mut() = match response.content {
         Content::Empty => Reply::Bytes(None),

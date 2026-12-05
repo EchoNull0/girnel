@@ -124,6 +124,10 @@ Known limits:
   before its signature is checked, have 30 seconds to arrive; a request body may
   not pause for more than 60 seconds, nor an answer go untaken for more than 5
   minutes. Nothing else limits what one client can take up.
+- What is left of a body after the answer, of a refused upload for instance, is
+  read and thrown away for up to 256 MiB and 30 seconds, so that the client can
+  read the answer. Beyond that the connection is closed, and Firefox and Safari
+  then likely report a network error instead of the refusal.
 - Unfinished multipart uploads and old versions stay until they are deleted,
   unless a lifecycle rule says otherwise.
 - The on-disk format may still change without a migration.

@@ -101,8 +101,8 @@ def fetch(page, url, method="GET", headers=None, size=None, fields=None):
         "url": url, "method": method, "headers": headers or {}, "size": size, "fields": fields})
 
 
-def status(result, want, code=None):
-    assert result.get("status") == want, (want, result)
+def status(result, want, code=None, what=""):
+    assert result.get("status") == want, (what, want, code, result)
     if code:
         assert "<Code>%s</Code>" % code in result["text"], (code, result)
 
@@ -153,7 +153,7 @@ def run(browser, server, app, other):
     status(fetch(page, url("get_object", Key="absent")), 404, "NoSuchKey")
     status(fetch(page, url("get_object", Key=key) + "0"), 403, "SignatureDoesNotMatch")
     status(fetch(page, url("put_object", Key="refused") + "0", "PUT", size=BIG),
-           403, "SignatureDoesNotMatch")
+           403, "SignatureDoesNotMatch", "large PUT")
     assert "refused" not in keys()
     print("  refusals are readable")
 
@@ -179,8 +179,10 @@ def run(browser, server, app, other):
     assert "<Key>up/photo.bin</Key>" in r["text"], r
     assert stored("up/photo.bin") == data
     p = policy("up/small", conditions=[["content-length-range", 0, 1000]])
-    status(fetch(page, p["url"], "POST", size=1001, fields=p["fields"]), 400, "EntityTooLarge")
-    status(fetch(page, p["url"], "POST", size=BIG, fields=p["fields"]), 400, "EntityTooLarge")
+    status(fetch(page, p["url"], "POST", size=1001, fields=p["fields"]),
+           400, "EntityTooLarge", "just over the limit")
+    status(fetch(page, p["url"], "POST", size=BIG, fields=p["fields"]),
+           400, "EntityTooLarge", "far over the limit")
     assert "up/small" not in keys()
     print("  form data by fetch")
 
