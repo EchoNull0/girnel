@@ -104,6 +104,10 @@ Known limits:
 - Killing the server in the middle of writes is tested; resistance to power loss
   is not.
 
+## Speed
+
+See [BENCHMARKS.md](BENCHMARKS.md) for what has been measured, and what has not.
+
 ## A note for users of the AWS SDK for Python
 
 After an upload whose `Expect: 100-continue` is answered without the `100` (an
