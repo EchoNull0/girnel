@@ -1,7 +1,7 @@
 //! The multipart upload operations.
 
 use super::*;
-use crate::store::{Chosen, MAX_PARTS, rolled_up};
+use crate::store::{Chosen, Completion, MAX_PARTS, UploadChecksum, rolled_up};
 
 pub(super) fn part_number(query: &Query) -> Result<u32> {
     query
@@ -9,6 +9,30 @@ pub(super) fn part_number(query: &Query) -> Result<u32> {
         .and_then(|v| v.parse().ok())
         .filter(|n| (1..=MAX_PARTS).contains(n))
         .ok_or_else(|| S3Error::invalid_argument("partNumber must be from 1 to 10000"))
+}
+
+/// What `x-amz-checksum-algorithm` and `-type` ask of a new upload.
+fn upload_checksum(request: &Request) -> Result<Option<UploadChecksum>> {
+    let kind = request.header("x-amz-checksum-type");
+    let Some(algorithm) = request.checksum_algorithm()? else {
+        return match kind {
+            None => Ok(None),
+            Some(_) => Err(S3Error::invalid_request(
+                "A checksum type needs a checksum algorithm",
+            )),
+        };
+    };
+    let whole = match kind {
+        None => algorithm == Algorithm::Crc64Nvme,
+        Some("FULL_OBJECT") if algorithm.can_cover_whole() => true,
+        Some("COMPOSITE") if algorithm != Algorithm::Crc64Nvme => false,
+        Some(_) => {
+            return Err(S3Error::invalid_request(
+                "The algorithm does not allow this checksum type",
+            ));
+        }
+    };
+    Ok(Some(UploadChecksum { algorithm, whole }))
 }
 
 fn parse_complete(body: &[u8]) -> Result<Vec<Chosen>> {
@@ -23,20 +47,22 @@ fn parse_complete(body: &[u8]) -> Result<Vec<Chosen>> {
         if node.tag_name().name() != "Part" || parts.len() >= MAX_PARTS as usize {
             return Err(S3Error::malformed_xml());
         }
-        let (mut number, mut etag, mut crc32) = (None, None, None);
+        let (mut number, mut etag, mut checksum) = (None, None, None);
         for field in node.children().filter(|n| n.is_element()) {
             let value = field.text().unwrap_or("").trim();
             match field.tag_name().name() {
                 "PartNumber" => number = value.parse().ok(),
                 "ETag" => etag = Some(value.to_string()),
-                "ChecksumCRC32" => {
-                    let raw = base64_decode(value).and_then(|d| <[u8; 4]>::try_from(d).ok());
-                    crc32 = Some(u32::from_be_bytes(raw.ok_or_else(S3Error::malformed_xml)?));
-                }
                 other => {
-                    return Err(S3Error::not_implemented(format!(
-                        "Part field {other} is not implemented"
-                    )));
+                    let Some(algorithm) = Algorithm::from_element(other) else {
+                        return Err(S3Error::not_implemented(format!(
+                            "Part field {other} is not implemented"
+                        )));
+                    };
+                    let value = value.to_string();
+                    if checksum.replace(Checksum { algorithm, value }).is_some() {
+                        return Err(S3Error::malformed_xml());
+                    }
                 }
             }
         }
@@ -44,7 +70,7 @@ fn parse_complete(body: &[u8]) -> Result<Vec<Chosen>> {
             (Some(number), Some(etag)) => parts.push(Chosen {
                 number,
                 etag,
-                crc32,
+                checksum,
             }),
             _ => return Err(S3Error::malformed_xml()),
         }
@@ -59,23 +85,22 @@ impl Service {
         bucket: &str,
         key: &str,
     ) -> Result<Response> {
-        if request
-            .header("x-amz-checksum-algorithm")
-            .is_some_and(|a| !a.eq_ignore_ascii_case("CRC32"))
-        {
-            return Err(S3Error::not_implemented(
-                "Only the CRC32 checksum is implemented",
-            ));
-        }
+        let checksum = upload_checksum(request)?;
         let id = self
             .store
-            .create_upload(bucket, key, stored_headers(request)?)?;
+            .create_upload(bucket, key, stored_headers(request)?, checksum)?;
         let xml = Xml::new().root("InitiateMultipartUploadResult", |x| {
             x.text("Bucket", bucket);
             x.text("Key", key);
             x.text("UploadId", &id);
         });
-        Ok(Response::xml(200, xml))
+        let r = Response::xml(200, xml);
+        Ok(match checksum {
+            Some(c) => r
+                .header("x-amz-checksum-algorithm", c.algorithm.name())
+                .header("x-amz-checksum-type", c.kind()),
+            None => r,
+        })
     }
 
     pub(super) fn complete_upload(
@@ -94,7 +119,15 @@ impl Service {
             })
             .transpose()?;
         let chosen = parse_complete(body)?;
-        let meta = self.store.complete_upload(bucket, key, id, &chosen, size)?;
+        let completion = Completion {
+            size,
+            checksum: request.checksum()?,
+            kind: request.header("x-amz-checksum-type").map(str::to_string),
+            precondition: request.precondition(),
+        };
+        let meta = self
+            .store
+            .complete_upload(bucket, key, id, &chosen, &completion)?;
         let xml = Xml::new().root("CompleteMultipartUploadResult", |x| {
             let host = request.header("host").unwrap_or_default();
             x.text(
@@ -107,6 +140,10 @@ impl Service {
             x.text("Bucket", bucket);
             x.text("Key", key);
             x.text("ETag", &meta.etag());
+            if let Some(c) = meta.checksum() {
+                x.text(c.algorithm.element(), &c.value);
+                x.text("ChecksumType", c.kind());
+            }
         });
         Ok(Response::xml(200, xml))
     }
@@ -121,6 +158,7 @@ impl Service {
                 .parse()
                 .map_err(|_| S3Error::invalid_argument("Bad part-number-marker"))?,
         };
+        let checksum = self.store.upload_checksum(bucket, key, id)?;
         let mut parts = self.store.list_parts(bucket, key, id)?;
         parts.retain(|p| p.number > marker);
         let truncated = max > 0 && parts.len() > max;
@@ -135,6 +173,10 @@ impl Service {
             });
             self.owner(x);
             x.text("StorageClass", "STANDARD");
+            if let Some(c) = checksum {
+                x.text("ChecksumAlgorithm", c.algorithm.name());
+                x.text("ChecksumType", c.kind());
+            }
             x.text("PartNumberMarker", &marker.to_string());
             if let Some(last) = parts.last() {
                 x.text("NextPartNumberMarker", &last.number.to_string());
@@ -147,6 +189,9 @@ impl Service {
                     x.text("LastModified", &iso8601(p.modified));
                     x.text("ETag", &crate::store::etag(&p.md5, 0));
                     x.text("Size", &p.size.to_string());
+                    if let Some(c) = &p.checksum {
+                        x.text(c.algorithm.element(), &c.value);
+                    }
                 });
             }
         });
@@ -248,7 +293,9 @@ mod tests {
               <ChecksumCRC32>NhCmhg==</ChecksumCRC32></Part></CompleteMultipartUpload>",
         )
         .unwrap();
-        assert_eq!((parts[0].number, parts[0].crc32), (2, Some(0x3610_a686)));
+        let checksum = parts[0].checksum.as_ref().unwrap();
+        assert_eq!(parts[0].number, 2);
+        assert_eq!(checksum.encode(), "CRC32:NhCmhg==");
         for bad in [
             &b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber></Part></CompleteMultipartUpload>"[..],
             b"<Delete/>",

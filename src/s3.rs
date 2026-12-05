@@ -8,8 +8,9 @@ mod transfer;
 
 use crate::auth::{self, Credentials, Signed};
 use crate::body::{self, Expect, Payload};
+use crate::checksum::{Algorithm, Checksum};
 use crate::error::{Result, S3Error};
-use crate::store::{Data, Entry, MAX_OBJECT, Store, rolled_up};
+use crate::store::{Data, Entry, MAX_OBJECT, PRIVATE, Precondition, Store, rolled_up};
 use crate::util::{base64_decode, hex, http_date, iso8601, now_ms, percent_decode, uri_encode};
 use crate::xml::Xml;
 use std::io::{BufRead, Read};
@@ -67,6 +68,10 @@ impl Response {
         self.headers.push((name.to_string(), value.into()));
         self
     }
+    fn checksum(self, c: &Checksum) -> Response {
+        self.header(c.algorithm.header(), c.value.clone())
+            .header("x-amz-checksum-type", c.kind())
+    }
     fn xml(status: u16, body: String) -> Response {
         let mut r = Response::new(status).header("content-type", "application/xml");
         r.content = Content::Bytes(body.into_bytes());
@@ -113,9 +118,6 @@ impl Query {
             .find(|(k, _)| k != b"x-id" && !allowed.iter().any(|a| k == a.as_bytes()))
         {
             None => Ok(()),
-            Some((k, _)) if k.starts_with(b"X-Amz-") => Err(S3Error::not_implemented(
-                "Presigned URLs are not implemented",
-            )),
             Some((k, _)) => Err(S3Error::not_implemented(format!(
                 "Query parameter {} is not implemented here",
                 String::from_utf8_lossy(k)
@@ -132,17 +134,24 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `read` and `write` say that the request reads or writes an object,
-    /// where ranges and copy sources have a meaning.
-    fn refuse_unsupported(&self, read: bool, write: bool) -> Result<()> {
+    /// Refuses headers that ask for something this operation would not do.
+    fn refuse_unsupported(&self, object: bool, query: &Query) -> Result<()> {
+        let method = self.method.as_str();
+        let upload = query.has("uploadId");
+        let read = object && matches!(method, "GET" | "HEAD") && !upload;
+        let write = object && method == "PUT";
+        // Conditions on changes: of a whole object only.
+        let creates = object && ((method == "PUT" && !upload) || (method == "POST" && upload));
+        let deletes = object && method == "DELETE" && !upload;
         for (name, value) in &self.headers {
             let unsupported = match name.as_str() {
                 "range" => !read,
                 "x-amz-copy-source" | "x-amz-copy-source-range" => !write,
                 "x-amz-metadata-directive" => !write && value != "COPY",
                 "x-amz-tagging-directive" => value != "COPY",
-                // Conditions on writes and deletions are not implemented.
-                "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" => !read,
+                "if-match" => !(read || creates || deletes),
+                "if-none-match" => !(read || creates),
+                "if-modified-since" | "if-unmodified-since" => !read,
                 "x-amz-copy-source-if-match"
                 | "x-amz-copy-source-if-none-match"
                 | "x-amz-copy-source-if-modified-since"
@@ -154,10 +163,9 @@ impl Request {
                 "x-amz-acl" => value != "private",
                 "x-amz-storage-class" => value != "STANDARD",
                 "x-amz-bucket-object-lock-enabled" => !value.eq_ignore_ascii_case("false"),
-                "x-amz-trailer" => !value.eq_ignore_ascii_case("x-amz-checksum-crc32"),
-                "x-amz-checksum-mode" | "x-amz-checksum-algorithm" | "x-amz-checksum-crc32" => {
-                    false
-                }
+                "x-amz-trailer" => Algorithm::from_header(value).is_none(),
+                "x-amz-checksum-mode" | "x-amz-checksum-algorithm" | "x-amz-checksum-type" => false,
+                n if Algorithm::from_header(n).is_some() => false,
                 n => [
                     "x-amz-checksum-",
                     "x-amz-copy-source-",
@@ -176,6 +184,39 @@ impl Request {
             }
         }
         Ok(())
+    }
+
+    /// The checksum sent in a header, of which there may be one.
+    fn checksum(&self) -> Result<Option<Checksum>> {
+        let mut found = self.headers.iter().filter_map(|(n, v)| {
+            Algorithm::from_header(n).map(|algorithm| Checksum {
+                algorithm,
+                value: v.clone(),
+            })
+        });
+        let first = found.next();
+        if found.next().is_some() {
+            return Err(S3Error::invalid_request("Only one checksum may be sent"));
+        }
+        Ok(first)
+    }
+
+    /// The algorithm named by `x-amz-checksum-algorithm`.
+    fn checksum_algorithm(&self) -> Result<Option<Algorithm>> {
+        self.header("x-amz-checksum-algorithm")
+            .map(|v| {
+                Algorithm::from_name(v)
+                    .ok_or_else(|| S3Error::invalid_argument("Unknown checksum algorithm"))
+            })
+            .transpose()
+    }
+
+    fn precondition(&self) -> Precondition {
+        let get = |n| self.header(n).map(str::to_string);
+        Precondition {
+            if_match: get("if-match"),
+            if_none_match: get("if-none-match"),
+        }
     }
 }
 
@@ -203,12 +244,7 @@ impl Service {
     fn route<R: BufRead>(&self, request: &Request, body: R) -> Result<Response> {
         let path = percent_decode(&request.path)
             .ok_or_else(|| S3Error::new(400, "InvalidURI", "Bad percent-encoding"))?;
-        let query = Query::parse(&request.query)?;
-        if query.has("X-Amz-Algorithm") {
-            return Err(S3Error::not_implemented(
-                "Presigned URLs are not implemented",
-            ));
-        }
+        let mut query = Query::parse(&request.query)?;
         let signed = Signed {
             method: &request.method,
             path: &path,
@@ -216,10 +252,17 @@ impl Service {
             headers: &request.headers,
         };
         let context = auth::verify(&signed, &self.credentials, (now_ms() / 1000) as i64)?;
+        if query.has("X-Amz-Algorithm") {
+            query
+                .0
+                .retain(|(k, _)| !auth::PRESIGNED.iter().any(|p| k == p.as_bytes()));
+        }
+        // On the completion of an upload a checksum describes the object, not
+        // the request body.
+        let completes = request.method == "POST" && query.has("uploadId");
 
         let payload = || -> Result<Payload<R>> {
-            let declared = request.header("x-amz-content-sha256").unwrap_or_default();
-            let mode = body::mode(declared, &context)?;
+            let mode = body::mode(&context.payload, &context)?;
             let chunked = matches!(mode, body::Mode::Chunked { .. });
             let length_header = if chunked {
                 "x-amz-decoded-content-length"
@@ -253,8 +296,10 @@ impl Service {
             let expect = Expect {
                 length,
                 md5,
-                crc32: request.header("x-amz-checksum-crc32").map(str::to_string),
-                crc32_trailer: request.header("x-amz-trailer").is_some(),
+                checksum: if completes { None } else { request.checksum()? },
+                trailer: request
+                    .header("x-amz-trailer")
+                    .and_then(Algorithm::from_header),
             };
             Ok(Payload::new(body, mode, expect))
         };
@@ -267,10 +312,7 @@ impl Service {
         let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
         let method = request.method.as_str();
         let object = !key.is_empty();
-        request.refuse_unsupported(
-            object && matches!(method, "GET" | "HEAD"),
-            object && method == "PUT",
-        )?;
+        request.refuse_unsupported(object, &query)?;
         if bucket.is_empty() {
             if !key.is_empty() || method != "GET" {
                 return Err(method_not_allowed());
@@ -396,24 +438,35 @@ impl Service {
                     }
                     Some(_) => {}
                 }
+                if let Some(a) = request.checksum_algorithm()? {
+                    payload.compute(a)?;
+                }
+                // The client hears of a checksum only if it or its upload
+                // asked for one.
+                let mut asked = payload.algorithm().is_some();
                 let (etag, digests) = match part {
                     Some((id, number)) => {
+                        asked |= self.store.upload_checksum(bucket, key, id)?.is_some();
                         let (info, digests) =
                             self.store.put_part(bucket, key, id, number, &mut payload)?;
                         (crate::store::etag(&info.md5, 0), digests)
                     }
                     None => {
-                        let (meta, digests) = self.store.put(bucket, key, headers, &mut payload)?;
+                        let (meta, digests) = self.store.put(
+                            bucket,
+                            key,
+                            headers,
+                            &request.precondition(),
+                            &mut payload,
+                        )?;
                         (meta.etag(), digests)
                     }
                 };
-                let mut r = Response::new(200).header("etag", etag);
-                if request.header("x-amz-checksum-crc32").is_some()
-                    || request.header("x-amz-trailer").is_some()
-                {
-                    r = r.header("x-amz-checksum-crc32", base64_encode_u32(digests.crc32));
-                }
-                Ok(r)
+                let r = Response::new(200).header("etag", etag);
+                Ok(match digests.checksum.filter(|_| asked) {
+                    Some(c) => r.checksum(&c),
+                    None => r,
+                })
             }
             "GET" if upload.is_some() => self.list_parts(bucket, key, query),
             "GET" | "HEAD" => self.read(request, bucket, key, query),
@@ -425,7 +478,7 @@ impl Service {
                 }
                 None => {
                     version_is_null(query)?;
-                    self.store.delete(bucket, key)?;
+                    self.store.delete(bucket, key, &request.precondition())?;
                     Ok(Response::new(204))
                 }
             },
@@ -613,12 +666,16 @@ impl Service {
         let (keys, quiet) = parse_delete(body)?;
         let results: Vec<(String, Option<String>, Result<()>)> = keys
             .into_iter()
-            .map(|(key, version)| {
-                let result = match version.as_deref() {
-                    None | Some("null") => self.store.delete(bucket, &key),
+            .map(|d| {
+                let precondition = Precondition {
+                    if_match: d.etag,
+                    ..Precondition::default()
+                };
+                let result = match d.version.as_deref() {
+                    None | Some("null") => self.store.delete(bucket, &d.key, &precondition),
                     Some(_) => Err(S3Error::new(404, "NoSuchVersion", "Unknown version id")),
                 };
-                (key, version, result)
+                (d.key, d.version, result)
             })
             .collect();
         let xml = Xml::new().root("DeleteResult", |x| {
@@ -644,7 +701,12 @@ impl Service {
     }
 }
 
-type Deletion = (String, Option<String>);
+struct Deletion {
+    key: String,
+    version: Option<String>,
+    /// Delete only the object that has this ETag.
+    etag: Option<String>,
+}
 
 fn parse_delete(body: &[u8]) -> Result<(Vec<Deletion>, bool)> {
     let text = std::str::from_utf8(body).map_err(|_| S3Error::malformed_xml())?;
@@ -658,25 +720,28 @@ fn parse_delete(body: &[u8]) -> Result<(Vec<Deletion>, bool)> {
         match node.tag_name().name() {
             "Quiet" => quiet = node.text() == Some("true"),
             "Object" => {
-                let (mut key, mut version) = (None, None);
+                let (mut key, mut version, mut etag) = (None, None, None);
                 for field in node.children().filter(|n| n.is_element()) {
                     let value = field.text().unwrap_or("").to_string();
                     match field.tag_name().name() {
                         "Key" => key = Some(value),
                         "VersionId" => version = Some(value),
-                        // Conditions on a deletion must not be ignored.
-                        _ => {
-                            return Err(S3Error::not_implemented(
-                                "Conditional deletion is not implemented",
-                            ));
+                        "ETag" => etag = Some(value),
+                        // Other conditions must not be ignored.
+                        other => {
+                            return Err(S3Error::not_implemented(format!(
+                                "Deletion field {other} is not implemented"
+                            )));
                         }
                     }
                 }
-                keys.push((
-                    key.filter(|k| !k.is_empty())
+                keys.push(Deletion {
+                    key: key
+                        .filter(|k| !k.is_empty())
                         .ok_or_else(S3Error::malformed_xml)?,
                     version,
-                ));
+                    etag,
+                });
             }
             _ => return Err(S3Error::malformed_xml()),
         }
@@ -819,17 +884,6 @@ fn stored_headers(request: &Request) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-fn base64_encode_u32(v: u32) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    // Four bytes: 32 bits padded to 36, six characters and two `=`.
-    let wide = u64::from(v) << 4;
-    let mut s: String = (0..6)
-        .map(|i| T[((wide >> (30 - 6 * i)) & 63) as usize] as char)
-        .collect();
-    s.push_str("==");
-    s
-}
-
 fn unhex(s: &str) -> Option<String> {
     if !s.len().is_multiple_of(2) || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -846,22 +900,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checksum_encoding_round_trips() {
-        for v in [0, 1, 0x3610_a686, u32::MAX] {
-            assert_eq!(
-                base64_decode(&base64_encode_u32(v)),
-                Some(v.to_be_bytes().to_vec())
-            );
-        }
-    }
-
-    #[test]
     fn delete_documents() {
         let (keys, quiet) = parse_delete(
             b"<Delete><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>",
         )
         .unwrap();
-        assert_eq!((keys[0].0.as_str(), quiet), ("a&b", true));
+        assert_eq!((keys[0].key.as_str(), quiet), ("a&b", true));
         let deep = format!(
             "<Delete>{}{}</Delete>",
             "<a>".repeat(200_000),

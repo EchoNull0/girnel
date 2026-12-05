@@ -9,6 +9,7 @@
 //! one new object file, so reading an object never depends on its upload.
 
 use super::*;
+use crate::checksum::Hasher;
 use crate::util::now_ms;
 use md5::{Digest, Md5};
 use sha2::Sha256;
@@ -16,8 +17,34 @@ use sha2::Sha256;
 pub const MAX_PARTS: u32 = 10_000;
 const MIN_PART: u64 = 5 * 1024 * 1024;
 const MAX_MULTIPART: u64 = 5 * 1024 * 1024 * 1024 * 1024;
-/// Header of a part file holding the CRC32 of its data.
-const CRC32: &str = "crc32";
+/// Notes in an upload's information: the checksum its object will have.
+const ALGORITHM: &str = "girnel-checksum-algorithm";
+const WHOLE: &str = "girnel-checksum-whole";
+
+/// The checksum an upload was created to produce.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UploadChecksum {
+    pub algorithm: Algorithm,
+    /// Over the whole data, or composed from the checksums of the parts.
+    pub whole: bool,
+}
+
+impl UploadChecksum {
+    pub fn kind(&self) -> &'static str {
+        if self.whole {
+            "FULL_OBJECT"
+        } else {
+            "COMPOSITE"
+        }
+    }
+
+    fn of(info: &Meta) -> Option<UploadChecksum> {
+        Some(UploadChecksum {
+            algorithm: Algorithm::from_name(info.note(ALGORITHM)?)?,
+            whole: info.note(WHOLE).is_some(),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Upload {
@@ -32,13 +59,47 @@ pub struct PartInfo {
     pub size: u64,
     pub modified: u64,
     pub md5: [u8; 16],
+    pub checksum: Option<Checksum>,
 }
 
 /// A part as named by the request that completes an upload.
 pub struct Chosen {
     pub number: u32,
     pub etag: String,
-    pub crc32: Option<u32>,
+    pub checksum: Option<Checksum>,
+}
+
+/// What the request that completes an upload says beyond its parts.
+#[derive(Default)]
+pub struct Completion {
+    pub size: Option<u64>,
+    /// The checksum the object must turn out to have.
+    pub checksum: Option<Checksum>,
+    /// `COMPOSITE` or `FULL_OBJECT`.
+    pub kind: Option<String>,
+    pub precondition: Precondition,
+}
+
+fn bad_checksum() -> S3Error {
+    S3Error::new(400, "BadDigest", "The checksum does not match the object")
+}
+
+fn check_declared(completion: &Completion, actual: Option<&Checksum>) -> Result<()> {
+    if completion
+        .checksum
+        .as_ref()
+        .is_some_and(|c| actual != Some(c))
+    {
+        return Err(bad_checksum());
+    }
+    if let Some(kind) = &completion.kind
+        && actual.map(Checksum::kind) != Some(kind.as_str())
+    {
+        return Err(S3Error::invalid_request(
+            "The upload has a different checksum type",
+        ));
+    }
+    Ok(())
 }
 
 fn no_such_upload() -> S3Error {
@@ -106,8 +167,15 @@ impl Store {
         &self,
         bucket: &str,
         key: &str,
-        headers: Vec<(String, String)>,
+        mut headers: Vec<(String, String)>,
+        checksum: Option<UploadChecksum>,
     ) -> Result<String> {
+        if let Some(c) = checksum {
+            headers.push((ALGORITHM.into(), c.algorithm.name().into()));
+            if c.whole {
+                headers.push((WHOLE.into(), String::new()));
+            }
+        }
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|_| S3Error::internal("no random numbers"))?;
         let id = hex(&random);
@@ -141,6 +209,15 @@ impl Store {
         Ok(id)
     }
 
+    pub fn upload_checksum(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+    ) -> Result<Option<UploadChecksum>> {
+        Ok(UploadChecksum::of(&self.upload(bucket, key, id)?.1))
+    }
+
     pub fn put_part<R: BufRead>(
         &self,
         bucket: &str,
@@ -162,21 +239,29 @@ impl Store {
         payload: &mut Payload<R>,
         expected: Option<[u8; 32]>,
     ) -> Result<(PartInfo, Digests)> {
-        let (dir, _) = self.upload(bucket, key, id)?;
+        let (dir, info) = self.upload(bucket, key, id)?;
+        // Every part gets a checksum, to compare with the one a completion
+        // may list: the upload's, else the request's, else CRC32.
+        match UploadChecksum::of(&info) {
+            Some(c) => payload.compute(c.algorithm)?,
+            None if payload.algorithm().is_none() => payload.compute(Algorithm::Crc32)?,
+            None => {}
+        }
         let mut staged = self.stage()?;
         let digests = staged.fill(payload, MAX_OBJECT)?;
         if expected.is_some_and(|e| e != digests.sha256) {
             return Err(S3Error::internal("the copy source is damaged"));
         }
-        let meta = Meta {
+        let mut meta = Meta {
             key: key.to_string(),
             size: digests.length,
             modified: now_ms(),
             md5: digests.md5,
             sha256: digests.sha256,
-            headers: vec![(CRC32.into(), digests.crc32.to_string())],
+            headers: Vec::new(),
             parts: Vec::new(),
         };
+        meta.set_checksum(digests.checksum.clone());
         staged.seal(&meta)?;
         {
             let _guard = self.lock();
@@ -189,6 +274,7 @@ impl Store {
             size: meta.size,
             modified: meta.modified,
             md5: meta.md5,
+            checksum: digests.checksum.clone(),
         };
         Ok((info, digests))
     }
@@ -235,7 +321,7 @@ impl Store {
         key: &str,
         id: &str,
         chosen: &[Chosen],
-        declared_size: Option<u64>,
+        completion: &Completion,
     ) -> Result<Meta> {
         if chosen.is_empty() {
             return Err(S3Error::malformed_xml());
@@ -254,10 +340,14 @@ impl Store {
             .collect();
         let (dir, info) = match self.upload(bucket, key, id) {
             Err(e) if e.code == "NoSuchUpload" => {
-                return self.already_completed(bucket, key, &chosen).ok_or(e);
+                let meta = self.already_completed(bucket, key, &chosen).ok_or(e)?;
+                check_declared(completion, meta.checksum().as_ref())?;
+                return Ok(meta);
             }
             other => other?,
         };
+        self.check(bucket, key, &completion.precondition)?;
+        let wanted = UploadChecksum::of(&info);
         // Check every part before copying any.
         let open = |c: &Chosen| -> Result<(Meta, File)> {
             if !(1..=MAX_PARTS).contains(&c.number) {
@@ -269,20 +359,28 @@ impl Store {
             if c.etag.trim_matches('"') != hex(&meta.md5) {
                 return Err(invalid_part());
             }
-            let crc = meta.headers.iter().find(|(n, _)| n == CRC32);
-            if let Some(declared) = c.crc32
-                && crc.is_none_or(|(_, v)| *v != declared.to_string())
-            {
+            if c.checksum.is_some() && c.checksum != meta.checksum() {
                 return Err(invalid_part());
             }
             Ok((meta, file))
         };
         let mut sizes = Vec::with_capacity(chosen.len());
         let mut digests = Md5::new();
+        let mut composite = wanted
+            .filter(|w| !w.whole)
+            .map(|w| Hasher::new(w.algorithm));
         for &c in &chosen {
             let (meta, _) = open(c)?;
             sizes.push(meta.size);
             digests.update(meta.md5);
+            if let Some(composite) = &mut composite {
+                let part = meta
+                    .checksum()
+                    .filter(|p| p.algorithm == composite.algorithm())
+                    .and_then(|p| p.raw())
+                    .ok_or_else(invalid_part)?;
+                composite.update(&part);
+            }
         }
         if sizes[..sizes.len() - 1].iter().any(|&s| s < MIN_PART) {
             return Err(S3Error::new(
@@ -295,7 +393,7 @@ impl Store {
         if size > MAX_MULTIPART {
             return Err(S3Error::new(400, "EntityTooLarge", "Object too large"));
         }
-        if declared_size.is_some_and(|n| n != size) {
+        if completion.size.is_some_and(|n| n != size) {
             return Err(S3Error::invalid_request(
                 "The parts do not add up to x-amz-mp-object-size",
             ));
@@ -303,6 +401,7 @@ impl Store {
 
         let mut staged = self.stage()?;
         let mut whole = Sha256::new();
+        let mut covering = wanted.filter(|w| w.whole).map(|w| Hasher::new(w.algorithm));
         let mut chunk = vec![0u8; 256 * 1024];
         for (c, expected) in chosen.iter().zip(&sizes) {
             // A part replaced since the check above fails here.
@@ -317,13 +416,26 @@ impl Store {
                     break;
                 }
                 whole.update(&chunk[..n]);
+                if let Some(h) = &mut covering {
+                    h.update(&chunk[..n]);
+                }
                 staged.file.write_all(&chunk[..n])?;
             }
             if payload.digests()?.sha256 != meta.sha256 {
                 return Err(S3Error::internal("a stored part is damaged"));
             }
         }
-        let meta = Meta {
+        let checksum = match (covering, composite) {
+            (Some(h), _) => Some(h.checksum()),
+            (None, Some(h)) => {
+                let mut c = h.checksum();
+                c.value = format!("{}-{}", c.value, sizes.len());
+                Some(c)
+            }
+            (None, None) => None,
+        };
+        check_declared(completion, checksum.as_ref())?;
+        let mut meta = Meta {
             key: key.to_string(),
             size,
             modified: now_ms(),
@@ -332,6 +444,7 @@ impl Store {
             headers: info.headers,
             parts: sizes,
         };
+        meta.set_checksum(checksum);
         staged.seal(&meta)?;
 
         let objects = self.bucket_dir(bucket).join("objects");
@@ -345,6 +458,7 @@ impl Store {
             if !dir.join("info").exists() {
                 return Err(no_such_upload());
             }
+            completion.precondition.check(b.objects.get(key))?;
             fs::rename(&staged.temp.0, objects.join(object_name(key)))?;
             b.objects.insert(key.to_string(), Entry::from(&meta));
             fs::rename(&dir, &doomed.0)?;
@@ -399,6 +513,7 @@ impl Store {
                 size: meta.size,
                 modified: meta.modified,
                 md5: meta.md5,
+                checksum: meta.checksum(),
             });
         }
         parts.sort_by_key(|p| p.number);

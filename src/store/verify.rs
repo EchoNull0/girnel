@@ -179,7 +179,8 @@ mod tests {
 
     fn put(s: &Store, key: &str, data: &[u8]) {
         let mut p = Payload::new(data, Mode::Plain(None), Expect::default());
-        s.put("bkt", key, Vec::new(), &mut p).unwrap();
+        s.put("bkt", key, Vec::new(), &Precondition::default(), &mut p)
+            .unwrap();
     }
 
     fn flip(path: &Path, at: usize) {
@@ -210,7 +211,7 @@ mod tests {
         s.create_bucket("bkt").unwrap();
         put(&s, "k", b"0123456789");
         put(&s, "empty", b"");
-        let id = s.create_upload("bkt", "up", Vec::new()).unwrap();
+        let id = s.create_upload("bkt", "up", Vec::new(), None).unwrap();
         let mut p = Payload::new(&b"part"[..], Mode::Plain(None), Expect::default());
         s.put_part("bkt", "up", &id, 1, &mut p).unwrap();
         assert!(scrub(&dir).is_err(), "not while the store is open");
@@ -233,8 +234,9 @@ mod tests {
         assert!(drain(&s, "k", 0, 10).is_err());
         assert_eq!(drain(&s, "k", 2, 8).unwrap(), 8);
         assert_eq!(drain(&s, "empty", 0, 0).unwrap(), 0);
+        let always = Precondition::default();
         assert!(
-            s.copy(("bkt", "k"), ("bkt", "c"), None, |_| Ok(()))
+            s.copy(("bkt", "k"), ("bkt", "c"), None, None, &always, |_| Ok(()))
                 .is_err()
         );
         assert!(

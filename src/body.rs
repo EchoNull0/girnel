@@ -3,8 +3,9 @@
 //! nothing built from a bad payload is ever committed.
 
 use crate::auth::Context;
+use crate::checksum::{Algorithm, Checksum, Hasher};
 use crate::error::{Result, S3Error};
-use crate::util::{base64_decode, constant_time_eq, hex, hmac_sha256, sha256};
+use crate::util::{constant_time_eq, hex, hmac_sha256, sha256};
 use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Read};
@@ -48,10 +49,10 @@ pub struct Expect {
     /// Payload length after any `aws-chunked` decoding.
     pub length: Option<u64>,
     pub md5: Option<[u8; 16]>,
-    /// Base64 `x-amz-checksum-crc32` sent as a header.
-    pub crc32: Option<String>,
-    /// The client announced a CRC32 in the trailer.
-    pub crc32_trailer: bool,
+    /// An `x-amz-checksum-*` sent as a header.
+    pub checksum: Option<Checksum>,
+    /// The client announced this checksum in the trailer.
+    pub trailer: Option<Algorithm>,
 }
 
 enum State {
@@ -75,7 +76,7 @@ pub struct Payload<R> {
     length: u64,
     sha256: Sha256,
     md5: Md5,
-    crc32: crc32fast::Hasher,
+    checksum: Option<Hasher>,
     verified: bool,
 }
 
@@ -84,7 +85,8 @@ pub struct Digests {
     pub length: u64,
     pub sha256: [u8; 32],
     pub md5: [u8; 16],
-    pub crc32: u32,
+    /// Of the algorithm the client or the server asked for, if any.
+    pub checksum: Option<Checksum>,
 }
 
 fn fail<T>(e: S3Error) -> io::Result<T> {
@@ -103,16 +105,17 @@ fn bad_signature() -> S3Error {
     )
 }
 
-fn crc32_matches(declared: &str, actual: u32) -> bool {
-    base64_decode(declared).is_some_and(|d| d == actual.to_be_bytes())
-}
-
 impl<R: BufRead> Payload<R> {
     pub fn new(source: R, mode: Mode, expect: Expect) -> Self {
         let (state, declared_sha256, signer, trailer) = match mode {
             Mode::Plain(h) => (State::Plain, h, None, false),
             Mode::Chunked { signer, trailer } => (State::ChunkStart, None, signer, trailer),
         };
+        let algorithm = expect
+            .checksum
+            .as_ref()
+            .map(|c| c.algorithm)
+            .or(expect.trailer);
         Payload {
             source,
             state,
@@ -123,9 +126,31 @@ impl<R: BufRead> Payload<R> {
             length: 0,
             sha256: Sha256::new(),
             md5: Md5::new(),
-            crc32: crc32fast::Hasher::new(),
+            checksum: algorithm.map(Hasher::new),
             verified: false,
         }
+    }
+
+    /// Asks for a checksum of this algorithm among the digests. Only one can
+    /// be had; call before reading.
+    pub fn compute(&mut self, algorithm: Algorithm) -> Result<()> {
+        match &self.checksum {
+            None => {
+                debug_assert_eq!(self.length, 0);
+                self.checksum = Some(Hasher::new(algorithm));
+                Ok(())
+            }
+            Some(h) if h.algorithm() == algorithm => Ok(()),
+            Some(h) => Err(S3Error::invalid_request(format!(
+                "The checksum must be {}, not {}",
+                algorithm.name(),
+                h.algorithm().name()
+            ))),
+        }
+    }
+
+    pub fn algorithm(&self) -> Option<Algorithm> {
+        self.checksum.as_ref().map(Hasher::algorithm)
     }
 
     /// Call after reading to the end.
@@ -137,7 +162,7 @@ impl<R: BufRead> Payload<R> {
             length: self.length,
             sha256: self.sha256.clone().finalize().into(),
             md5: self.md5.clone().finalize().into(),
-            crc32: self.crc32.clone().finalize(),
+            checksum: self.checksum.as_ref().map(Hasher::checksum),
         })
     }
 
@@ -148,7 +173,9 @@ impl<R: BufRead> Payload<R> {
         }
         self.sha256.update(data);
         self.md5.update(data);
-        self.crc32.update(data);
+        if let Some(h) = &mut self.checksum {
+            h.update(data);
+        }
         Ok(())
     }
 
@@ -219,7 +246,7 @@ impl<R: BufRead> Payload<R> {
 
     fn finish_trailer(&mut self) -> io::Result<()> {
         let mut canonical = String::new();
-        let mut crc = None;
+        let mut sent = None;
         let mut signature = None;
         loop {
             let line = self.line()?;
@@ -235,9 +262,9 @@ impl<R: BufRead> Payload<R> {
             }
             if name == "x-amz-trailer-signature" {
                 signature = Some(value.to_string());
-            } else if name == "x-amz-checksum-crc32" && crc.is_none() {
+            } else if self.expect.trailer.is_some_and(|a| a.header() == name) && sent.is_none() {
                 canonical.push_str(&format!("{name}:{value}\n"));
-                crc = Some(value.to_string());
+                sent = Some(value.to_string());
             } else {
                 return fail(bad_chunk());
             }
@@ -259,13 +286,17 @@ impl<R: BufRead> Payload<R> {
         } else if signature.is_some() {
             return fail(bad_chunk());
         }
-        match crc {
-            Some(v) if !crc32_matches(&v, self.crc32.clone().finalize()) => {
-                fail(checksum_mismatch())
-            }
-            None if self.expect.crc32_trailer => fail(bad_chunk()),
+        match sent {
+            Some(v) if !self.checksum_is(&v) => fail(checksum_mismatch()),
+            None if self.expect.trailer.is_some() => fail(bad_chunk()),
             _ => Ok(()),
         }
+    }
+
+    fn checksum_is(&self, declared: &str) -> bool {
+        self.checksum
+            .as_ref()
+            .is_some_and(|h| h.checksum().value == declared)
     }
 
     fn verify(&mut self) -> io::Result<()> {
@@ -290,8 +321,8 @@ impl<R: BufRead> Payload<R> {
                 "The body does not match Content-MD5",
             ));
         }
-        if let Some(v) = &self.expect.crc32
-            && !crc32_matches(v, self.crc32.clone().finalize())
+        if let Some(c) = &self.expect.checksum
+            && !self.checksum_is(&c.value)
         {
             return fail(checksum_mismatch());
         }
@@ -301,11 +332,7 @@ impl<R: BufRead> Payload<R> {
 }
 
 fn checksum_mismatch() -> S3Error {
-    S3Error::new(
-        400,
-        "BadDigest",
-        "The CRC32 checksum does not match the body",
-    )
+    S3Error::new(400, "BadDigest", "The checksum does not match the body")
 }
 
 impl<R: BufRead> Read for Payload<R> {
@@ -370,6 +397,7 @@ mod tests {
             date: "20130524T000000Z".into(),
             scope: "20130524/us-east-1/s3/aws4_request".into(),
             signature: "4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9".into(),
+            payload: "STREAMING-AWS4-HMAC-SHA256-PAYLOAD".into(),
         };
         let mut body = Vec::new();
         for (size, signature) in [
@@ -424,6 +452,13 @@ mod tests {
         }
     }
 
+    fn crc32_trailer() -> Expect {
+        Expect {
+            trailer: Some(Algorithm::Crc32),
+            ..Expect::default()
+        }
+    }
+
     #[test]
     fn unsigned_trailer_checksum() {
         let unsigned = || Mode::Chunked {
@@ -433,12 +468,14 @@ mod tests {
         // CRC32("hello") = 0x3610a686
         let good = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
         assert_eq!(
-            read_all(good, unsigned(), Expect::default()).unwrap().0,
+            read_all(good, unsigned(), crc32_trailer()).unwrap().0,
             b"hello"
         );
         let bad = b"5\r\nhellO\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
-        let e = read_all(bad, unsigned(), Expect::default());
+        let e = read_all(bad, unsigned(), crc32_trailer());
         assert_eq!(e.err().map(|e| e.code), Some("BadDigest"));
+        // A trailer that was not announced.
+        assert!(read_all(good, unsigned(), Expect::default()).is_err());
     }
 
     /// Damaged bodies must be refused or decode to exactly the signed data;
@@ -459,7 +496,7 @@ mod tests {
         };
         let expect = || Expect {
             length: Some(11),
-            crc32_trailer: true,
+            trailer: Some(Algorithm::Crc32),
             ..Expect::default()
         };
         assert!(read_all(good, unsigned(), expect()).is_ok());

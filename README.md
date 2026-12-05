@@ -14,11 +14,20 @@ TLS proxy in front.
 ## What works
 
 - Signature Version 4 in the `Authorization` header, including `aws-chunked`
-  bodies; `x-amz-content-sha256`, `Content-MD5` and CRC32 checksums are checked.
+  bodies, and presigned URLs with the `response-*` overrides;
+  `x-amz-content-sha256` and `Content-MD5` are checked.
+- Checksums: CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256, checked on upload,
+  kept, and returned with whole objects when asked
+  (`x-amz-checksum-mode: ENABLED`), also composite and full-object ones of
+  multipart uploads.
 - Buckets: create, delete, head, list.
 - Objects: put (up to 5 GiB), get, head, delete, batch delete, user metadata.
 - Reading ranges and single parts; `If-Match`, `If-None-Match` and the date
   conditions on reads and on copy sources.
+- Conditional writes: `If-Match` and `If-None-Match` on put, copy and multipart
+  completion, `If-Match` on delete and per key in a batch delete. Condition and
+  change happen as one step, so of writers racing with the same condition only
+  one wins. Deleting a key that is not there succeeds whatever the condition.
 - Copying objects, keeping or replacing their metadata.
 - Multipart upload: create, upload and copy parts, list, complete, abort. Large
   transfers by the AWS SDK for Python work.
@@ -29,9 +38,9 @@ TLS proxy in front.
   are cut off before the end.
 - `girnel scrub ./data` reads and checks every stored byte, changing nothing.
 
-Not yet: conditional writes and deletions, presigned URLs, checksums other than
-CRC32, returning checksums on reads, versioning, object lock, lifecycle, ACLs,
-policies, tagging, encryption. A request that asks for one of these gets
+Not yet: versioning, object lock, lifecycle, ACLs, policies, tagging,
+encryption, CORS, browser form uploads, Signature Version 2, conditions on size
+or modification time of a deletion. A request that asks for one of these gets
 `501 NotImplemented` rather than being half obeyed.
 
 ## Storage
@@ -69,14 +78,14 @@ test found this.
 ## Tests
 
     cargo test                                  # includes AWS's documented signature examples
-    python3 tools/sdk-test.py target/release/girnel      # needs boto3
+    python3 tools/sdk-test.py target/release/girnel      # needs boto3; all checksums with boto3[crt]
     python3 tools/crash-test.py target/release/girnel    # kills a busy server 30 times; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100
 
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
 of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
 the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
-`test_s3.py`, 210 pass today; the names are in `tools/s3tests-passing.txt`, and
+`test_s3.py`, 232 pass today; the names are in `tools/s3tests-passing.txt`, and
 losing one of them is an error. Most of the rest exercise features listed above
 as missing.
 

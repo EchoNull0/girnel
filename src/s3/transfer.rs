@@ -1,7 +1,7 @@
 //! Reading objects, whole or in ranges, and copying them.
 
 use super::*;
-use crate::store::Meta;
+use crate::store::{Meta, etag_listed};
 use crate::util::parse_http_date;
 
 /// The largest answer read into memory before it is sent.
@@ -18,11 +18,7 @@ enum Condition {
 /// The four conditional headers, in the order of precedence of RFC 9110.
 /// Dates that cannot be read are ignored, as it requires.
 fn evaluate<'a>(header: impl Fn(&str) -> Option<&'a str>, etag: &str, modified: u64) -> Condition {
-    let names = |list: &str| {
-        list.split(',').map(str::trim).any(|t| {
-            t == "*" || t.trim_start_matches("W/").trim_matches('"') == etag.trim_matches('"')
-        })
-    };
+    let names = |list: &str| etag_listed(list, etag);
     let modified = (modified / 1000) as i64;
     let date = |name| header(name).and_then(parse_http_date);
     let changed = match header("if-match") {
@@ -97,6 +93,34 @@ fn parse_range(header: &str, size: u64) -> Result<Option<(u64, u64)>> {
     }
 }
 
+/// Query parameters that replace headers of an answer, mostly for presigned
+/// URLs.
+const OVERRIDES: [&str; 6] = [
+    "response-cache-control",
+    "response-content-disposition",
+    "response-content-encoding",
+    "response-content-language",
+    "response-content-type",
+    "response-expires",
+];
+
+fn override_headers(headers: &mut Vec<(String, String)>, query: &Query) -> Result<()> {
+    for parameter in OVERRIDES {
+        let Some(value) = query.get(parameter)? else {
+            continue;
+        };
+        if value.bytes().any(|c| c.is_ascii_control() && c != b'\t') {
+            return Err(S3Error::invalid_argument(format!(
+                "{parameter} cannot be a header value"
+            )));
+        }
+        let name = &parameter["response-".len()..];
+        headers.retain(|(n, _)| n != name);
+        headers.push((name.to_string(), value.to_string()));
+    }
+    Ok(())
+}
+
 /// `x-amz-copy-source`: bucket and key.
 fn copy_source(value: &str) -> Result<(String, String)> {
     let bad = || S3Error::invalid_argument("Invalid x-amz-copy-source");
@@ -130,7 +154,9 @@ impl Service {
         key: &str,
         query: &Query,
     ) -> Result<Response> {
-        query.only(&["versionId", "partNumber"])?;
+        let mut allowed = vec!["versionId", "partNumber"];
+        allowed.extend(OVERRIDES);
+        query.only(&allowed)?;
         if !matches!(query.get("versionId")?, None | Some("null")) {
             return Err(S3Error::new(404, "NoSuchVersion", "Unknown version id"));
         }
@@ -190,7 +216,23 @@ impl Service {
         if let Some(n) = parts_count {
             r = r.header("x-amz-mp-parts-count", n.to_string());
         }
-        r.headers.extend(meta.headers.iter().cloned());
+        r.headers.extend(
+            meta.headers
+                .iter()
+                .filter(|(n, _)| !n.starts_with(PRIVATE))
+                .cloned(),
+        );
+        override_headers(&mut r.headers, query)?;
+        // Only with the whole object: a client checks it against what it gets.
+        if request
+            .header("x-amz-checksum-mode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("ENABLED"))
+            && range.is_none()
+            && !query.has("partNumber")
+            && let Some(c) = meta.checksum()
+        {
+            r = r.checksum(&c);
+        }
         if request.method == "GET" {
             let mut data = Data::new(file, &meta, start, length)?;
             // A small answer is read and checked before any of it is promised,
@@ -225,7 +267,7 @@ impl Service {
                 _ => Err(precondition_failed()),
             }
         };
-        let (root, etag, modified) = match part {
+        let (root, etag, modified, checksum) = match part {
             Some((id, number)) => {
                 let range = range
                     .map(|h| {
@@ -243,6 +285,7 @@ impl Service {
                     "CopyPartResult",
                     crate::store::etag(&info.md5, 0),
                     info.modified,
+                    info.checksum,
                 )
             }
             None => {
@@ -263,13 +306,31 @@ impl Service {
                         return Err(S3Error::invalid_argument("Unknown metadata directive"));
                     }
                 };
-                let meta = self.store.copy(from, (bucket, key), headers, check)?;
-                ("CopyObjectResult", meta.etag(), meta.modified)
+                let meta = self.store.copy(
+                    from,
+                    (bucket, key),
+                    headers,
+                    request.checksum_algorithm()?,
+                    &request.precondition(),
+                    check,
+                )?;
+                (
+                    "CopyObjectResult",
+                    meta.etag(),
+                    meta.modified,
+                    meta.checksum(),
+                )
             }
         };
         let xml = Xml::new().root(root, |x| {
             x.text("LastModified", &iso8601(modified));
             x.text("ETag", &etag);
+            if let Some(c) = &checksum {
+                x.text(c.algorithm.element(), &c.value);
+                if root == "CopyObjectResult" {
+                    x.text("ChecksumType", c.kind());
+                }
+            }
         });
         Ok(Response::xml(200, xml))
     }

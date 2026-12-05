@@ -3,7 +3,8 @@
 
 usage: sdk-test.py PATH-TO-GIRNEL      (needs boto3)
 """
-import hashlib, http.client, io, os, shutil, socket, subprocess, sys, tempfile, time
+import base64, hashlib, http.client, io, os, shutil, socket, subprocess, sys, tempfile, time
+import urllib.parse, zlib
 
 import boto3
 from botocore.config import Config
@@ -31,11 +32,12 @@ class Server:
         self.stop()
         raise SystemExit("server did not start")
 
-    def client(self, secret="testsecret"):
+    def client(self, secret="testsecret", signature=None):
         return boto3.client(
             "s3", endpoint_url="http://127.0.0.1:%d" % self.port, region_name="us-east-1",
             aws_access_key_id="testkey", aws_secret_access_key=secret,
             config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1},
+                          signature_version=signature,
                           proxies={}))
 
     def stop(self):
@@ -162,6 +164,134 @@ def early_answers(s3):
     s3.put_object(Bucket="demo", Key="empty", Body=b"")
 
 
+def conditions(s3):
+    """Writes and deletions that depend on what is there now."""
+    at = dict(Bucket="demo", Key="cond")
+    tag = s3.put_object(Body=b"one", IfNoneMatch="*", **at)["ETag"]
+    expect("PreconditionFailed", s3.put_object, Body=b"two", IfNoneMatch="*", **at)
+    expect("PreconditionFailed", s3.put_object, Body=b"two", IfMatch='"x"', **at)
+    expect("NoSuchKey", s3.put_object, Bucket="demo", Key="absent", Body=b"x", IfMatch=tag)
+    expect("PreconditionFailed", s3.copy_object, CopySource="demo/a", IfNoneMatch="*", **at)
+    assert s3.get_object(**at)["Body"].read() == b"one"
+    new = s3.put_object(Body=b"two", IfMatch=tag, **at)["ETag"]
+    expect("PreconditionFailed", s3.delete_object, IfMatch=tag, **at)
+    r = s3.delete_objects(Bucket="demo", Delete={"Objects": [{"Key": "cond", "ETag": tag}]})
+    assert r["Errors"][0]["Code"] == "PreconditionFailed", r
+    assert s3.get_object(**at)["Body"].read() == b"two"
+    # A completion that loses leaves the upload to be tried again.
+    up = s3.create_multipart_upload(**at)["UploadId"]
+    part = s3.upload_part(UploadId=up, PartNumber=1, Body=b"joined", **at)
+    done = dict(UploadId=up, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]}, **at)
+    expect("PreconditionFailed", s3.complete_multipart_upload, IfNoneMatch="*", **done)
+    expect("PreconditionFailed", s3.complete_multipart_upload, IfMatch=tag, **done)
+    s3.complete_multipart_upload(IfMatch=new, **done)
+    assert s3.get_object(**at)["Body"].read() == b"joined"
+    s3.delete_object(IfMatch="*", **at)
+    expect("404", s3.head_object, **at)
+
+
+def checksums(s3):
+    """Every algorithm the SDK can compute here, checked by both sides: the
+    server on upload, the SDK on download."""
+    algorithms = ["CRC32", "SHA1", "SHA256"]
+    try:
+        import awscrt  # CRC32C and CRC64NVME need it
+        algorithms += ["CRC32C", "CRC64NVME"]
+    except ImportError:
+        print("sdk test: no awscrt, CRC32C and CRC64NVME not tried with the SDK")
+    data = os.urandom(11 * 1024 * 1024 + 3)
+    for a in algorithms:
+        field, at = "Checksum" + a, dict(Bucket="demo", Key="sum " + a)
+        for body in (b"", b"hello", io.BytesIO(data)):
+            sent = s3.put_object(Body=body, ChecksumAlgorithm=a, **at)[field]
+            got = s3.get_object(ChecksumMode="ENABLED", **at)
+            got["Body"].read()  # raises if the SDK disagrees
+            assert got[field] == sent and got["ChecksumType"] == "FULL_OBJECT", got
+        expect("BadDigest", s3.put_object, Body=b"other", **{field: sent}, **at)
+        assert s3.head_object(ChecksumMode="ENABLED", **at)[field] == sent
+        assert field not in s3.head_object(**at)
+        assert field not in s3.get_object(Range="bytes=0-3", ChecksumMode="ENABLED", **at)
+        copy = s3.copy_object(Bucket="demo", Key="sum copy", CopySource=at)["CopyObjectResult"]
+        assert copy[field] == sent, copy
+        s3.delete_object(Bucket="demo", Key="sum copy")
+
+        # In parts: composed from the parts' checksums, or over the whole.
+        kinds = {"CRC64NVME": ["FULL_OBJECT"], "CRC32": ["COMPOSITE", "FULL_OBJECT"],
+                 "CRC32C": ["COMPOSITE", "FULL_OBJECT"]}.get(a, ["COMPOSITE"])
+        for kind in kinds:
+            up = s3.create_multipart_upload(ChecksumAlgorithm=a, ChecksumType=kind, **at)
+            assert (up["ChecksumAlgorithm"], up["ChecksumType"]) == (a, kind), up
+            up = up["UploadId"]
+            parts = []
+            for n, piece in enumerate((data[:6 << 20], data[6 << 20:]), 1):
+                r = s3.upload_part(UploadId=up, PartNumber=n, Body=piece, ChecksumAlgorithm=a, **at)
+                parts.append({"PartNumber": n, "ETag": r["ETag"], field: r[field]})
+            assert s3.list_parts(UploadId=up, **at)["Parts"][1][field] == parts[1][field]
+            done = dict(UploadId=up, **at)
+            wrong = [parts[0], dict(parts[1], **{field: parts[0][field]})]
+            expect("InvalidPart", s3.complete_multipart_upload,
+                   MultipartUpload={"Parts": wrong}, **done)
+            if kind == "FULL_OBJECT":
+                whole = s3.put_object(Bucket="demo", Key="whole", Body=data, ChecksumAlgorithm=a)[field]
+                s3.delete_object(Bucket="demo", Key="whole")
+            else:
+                h = {"CRC32": lambda b: zlib.crc32(b).to_bytes(4, "big"),
+                     "SHA1": lambda b: hashlib.sha1(b).digest(),
+                     "SHA256": lambda b: hashlib.sha256(b).digest()}.get(a)
+                whole = h and base64.b64encode(h(b"".join(
+                    base64.b64decode(p[field]) for p in parts))).decode() + "-2"
+            r = s3.complete_multipart_upload(
+                MultipartUpload={"Parts": parts}, **({field: whole} if whole else {}), **done)
+            assert r["ChecksumType"] == kind and (not whole or r[field] == whole), (r, whole)
+            got = s3.get_object(ChecksumMode="ENABLED", **at)
+            assert got["Body"].read() == data and got[field] == r[field]
+        s3.delete_object(**at)
+
+
+def presigned(server):
+    """URLs that carry their own signature, used without the SDK."""
+    s3 = server.client(signature="s3v4")
+    def fetch(method, url, body=None, headers={}):
+        u = urllib.parse.urlsplit(url)
+        c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+        c.request(method, u.path + "?" + u.query, body=body, headers=headers)
+        r = c.getresponse()
+        out = r.status, dict((k.lower(), v) for k, v in r.getheaders()), r.read()
+        c.close()
+        return out
+    def url(operation, expires=60, **params):
+        return s3.generate_presigned_url(
+            operation, Params=dict(Bucket="demo", **params), ExpiresIn=expires)
+    key = "signed 키+?"
+    put = url("put_object", Key=key)
+    assert "X-Amz-Signature=" in put
+    assert fetch("PUT", put, b"by url")[0] == 200
+    status, headers, body = fetch("GET", url("get_object", Key=key, ResponseContentType="a/b",
+                                             ResponseContentDisposition='attachment; filename="x"'))
+    assert (status, body, headers["content-type"]) == (200, b"by url", "a/b"), (status, body)
+    assert headers["content-disposition"] == 'attachment; filename="x"'
+    assert fetch("GET", url("get_object", Key=key, ResponseContentType="a\r\nx: y"))[0] == 400
+    good = url("get_object", Key=key)
+    assert fetch("HEAD", good)[0] == 403, "signed for another method"
+    assert fetch("GET", good.replace("signed", "Signed"))[0] == 403
+    assert fetch("GET", good + "&response-content-type=c%2Fd")[0] == 403
+    assert fetch("GET", good, headers={"x-amz-checksum-mode": "ENABLED"})[0] == 403
+    assert fetch("GET", good, headers={"Authorization": "AWS4-HMAC-SHA256 x"})[0] == 400
+    assert fetch("GET", good, headers={"Range": "bytes=3-"})[2] == b"url"
+    for expires in (0, -100, 604801):
+        try:
+            bad = url("get_object", expires, Key=key)
+        except AssertionError:
+            continue  # the CRT signer will not make such a URL
+        assert fetch("GET", bad)[0] == 403, expires
+    short = url("get_object", 1, Key=key)
+    time.sleep(2.1)
+    status, _, body = fetch("GET", short)
+    assert status == 403 and b"expired" in body, body
+    assert fetch("DELETE", url("delete_object", Key=key))[0] == 204
+    assert fetch("GET", good)[0] == 404
+
+
 def scrub(binary, data):
     r = subprocess.run([binary, "scrub", data], capture_output=True, text=True)
     return r.returncode, r.stdout
@@ -242,7 +372,6 @@ def main():
                ContentMD5="AAAAAAAAAAAAAAAAAAAAAA==")
         expect("SignatureDoesNotMatch", server.client("wrong").list_buckets)
         # Unimplemented features must fail loudly and change nothing.
-        expect("NotImplemented", s3.put_object, Bucket="demo", Key="a", Body=b"x", IfNoneMatch="*")
         expect("NotImplemented", s3.put_object_acl, Bucket="demo", Key="a", ACL="public-read")
         expect("PreconditionFailed", s3.copy_object, Bucket="demo", Key="c", CopySource="demo/a",
                CopySourceIfMatch="x")
@@ -259,6 +388,9 @@ def main():
         ranges(s3, big)
         copies(s3)
         multipart(s3, server)
+        conditions(s3)
+        checksums(s3)
+        presigned(server)
 
         c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
         c.request("PUT", "/demo/anon", body=b"x")
@@ -266,8 +398,6 @@ def main():
         c.close()
 
         # An upload cut off in the middle leaves nothing behind.
-        url = s3.generate_presigned_url("put_object", Params={"Bucket": "demo", "Key": "p"})
-        assert "X-Amz-" in url or "Signature" in url
         with socket.create_connection(("127.0.0.1", server.port)) as raw:
             raw.sendall(b"PUT /demo/cut HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc")
         expect("404", s3.head_object, Bucket="demo", Key="cut")

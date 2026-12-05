@@ -13,13 +13,17 @@
 //! database: the key index is rebuilt from the object files at start.
 //! Everything is flushed before a request is answered.
 
+mod condition;
 mod multipart;
 mod verify;
 
-pub use multipart::{Chosen, MAX_PARTS, PartInfo, Upload};
+pub use condition::{Precondition, etag_listed};
+
+pub use multipart::{Chosen, Completion, MAX_PARTS, PartInfo, Upload, UploadChecksum};
 pub use verify::{Data, Report, scrub};
 
 use crate::body::{Digests, Expect, Mode, Payload};
+use crate::checksum::{Algorithm, Checksum};
 use crate::error::{Result, S3Error};
 use crate::util::{hex, now_ms, sha256};
 use std::collections::BTreeMap;
@@ -34,6 +38,10 @@ const FOOTER: u64 = 4 + 32 + 8;
 /// Room for the part sizes of an object with the most parts.
 const MAX_META: u64 = 160 * 1024;
 pub const MAX_OBJECT: u64 = 5 * 1024 * 1024 * 1024;
+/// Entries of `Meta::headers` with this prefix are the store's own notes, not
+/// response headers.
+pub const PRIVATE: &str = "girnel-";
+const CHECKSUM: &str = "girnel-checksum";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meta {
@@ -51,6 +59,25 @@ pub struct Meta {
 impl Meta {
     pub fn etag(&self) -> String {
         etag(&self.md5, self.parts.len())
+    }
+
+    fn note(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The checksum kept for the client, if one was asked for.
+    pub fn checksum(&self) -> Option<Checksum> {
+        self.note(CHECKSUM).and_then(Checksum::decode)
+    }
+
+    fn set_checksum(&mut self, checksum: Option<Checksum>) {
+        self.headers.retain(|(n, _)| !n.starts_with(PRIVATE));
+        if let Some(c) = checksum {
+            self.headers.push((CHECKSUM.into(), c.encode()));
+        }
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -403,14 +430,15 @@ impl Store {
         bucket: &str,
         key: &str,
         headers: Vec<(String, String)>,
+        precondition: &Precondition,
         payload: &mut Payload<R>,
     ) -> Result<(Meta, Digests)> {
-        if !self.has_bucket(bucket) {
-            return Err(S3Error::no_such_bucket());
-        }
+        // Spares the upload when the answer is already known; the check that
+        // counts is the one made while committing.
+        self.check(bucket, key, precondition)?;
         let mut staged = self.stage()?;
         let digests = staged.fill(payload, MAX_OBJECT)?;
-        let meta = Meta {
+        let mut meta = Meta {
             key: key.to_string(),
             size: digests.length,
             modified: now_ms(),
@@ -419,17 +447,21 @@ impl Store {
             headers,
             parts: Vec::new(),
         };
+        meta.set_checksum(digests.checksum.clone());
         staged.seal(&meta)?;
-        self.commit(bucket, &staged, &meta)?;
+        self.commit(bucket, &staged, &meta, precondition)?;
         Ok((meta, digests))
     }
 
-    /// Copies an object, or replaces its headers when `headers` is given.
+    /// Copies an object, or replaces its headers when `headers` is given. The
+    /// copy keeps the kind of checksum of the source unless another is asked for.
     pub fn copy(
         &self,
         from: (&str, &str),
         to: (&str, &str),
         headers: Option<Vec<(String, String)>>,
+        algorithm: Option<Algorithm>,
+        precondition: &Precondition,
         check: impl FnOnce(&Meta) -> Result<()>,
     ) -> Result<Meta> {
         let (source, file) = self.get(from.0, from.1)?;
@@ -442,12 +474,17 @@ impl Store {
                 "The copy source is larger than 5 GiB; copy it in parts",
             ));
         }
+        self.check(to.0, to.1, precondition)?;
         let mut staged = self.stage()?;
-        let digests = staged.fill(&mut reread(file, source.size), MAX_OBJECT)?;
+        let mut payload = reread(file, source.size);
+        if let Some(a) = algorithm.or(source.checksum().map(|c| c.algorithm)) {
+            payload.compute(a)?;
+        }
+        let digests = staged.fill(&mut payload, MAX_OBJECT)?;
         if digests.sha256 != source.sha256 {
             return Err(S3Error::internal("the copy source is damaged"));
         }
-        let meta = Meta {
+        let mut meta = Meta {
             key: to.1.to_string(),
             size: digests.length,
             modified: now_ms(),
@@ -456,8 +493,9 @@ impl Store {
             headers: headers.unwrap_or(source.headers),
             parts: Vec::new(),
         };
+        meta.set_checksum(digests.checksum);
         staged.seal(&meta)?;
-        self.commit(to.0, &staged, &meta)?;
+        self.commit(to.0, &staged, &meta, precondition)?;
         Ok(meta)
     }
 
@@ -467,14 +505,29 @@ impl Store {
         Ok(Staged { temp, file })
     }
 
+    /// Whether a change under `key` would be allowed now.
+    fn check(&self, bucket: &str, key: &str, precondition: &Precondition) -> Result<()> {
+        let buckets = self.lock();
+        let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
+        precondition.check(b.objects.get(key))
+    }
+
     /// Makes a sealed file the object named in its metadata.
-    fn commit(&self, bucket: &str, staged: &Staged, meta: &Meta) -> Result<()> {
+    fn commit(
+        &self,
+        bucket: &str,
+        staged: &Staged,
+        meta: &Meta,
+        precondition: &Precondition,
+    ) -> Result<()> {
         let objects = self.bucket_dir(bucket).join("objects");
         {
             let mut buckets = self.lock();
             let b = buckets
                 .get_mut(bucket)
                 .ok_or_else(S3Error::no_such_bucket)?;
+            // Under the same lock as the change, so nothing comes between.
+            precondition.check(b.objects.get(&meta.key))?;
             fs::rename(&staged.temp.0, objects.join(object_name(&meta.key)))?;
             b.objects.insert(meta.key.clone(), Entry::from(meta));
         }
@@ -504,15 +557,17 @@ impl Store {
         Ok((meta, file))
     }
 
-    /// Deleting a key that does not exist succeeds, as in S3.
-    pub fn delete(&self, bucket: &str, key: &str) -> Result<()> {
+    /// Deleting a key that does not exist succeeds, as in S3, whatever the
+    /// precondition: there is nothing it could protect.
+    pub fn delete(&self, bucket: &str, key: &str, precondition: &Precondition) -> Result<()> {
         let objects = self.bucket_dir(bucket).join("objects");
         {
             let mut buckets = self.lock();
             let b = buckets
                 .get_mut(bucket)
                 .ok_or_else(S3Error::no_such_bucket)?;
-            if b.objects.contains_key(key) {
+            if let Some(current) = b.objects.get(key) {
+                precondition.check(Some(current))?;
                 fs::remove_file(objects.join(object_name(key)))?;
                 b.objects.remove(key);
             }
@@ -678,6 +733,7 @@ mod tests {
             "bkt",
             key,
             vec![("content-type".into(), "a/b".into())],
+            &Precondition::default(),
             &mut p,
         )
         .map(|r| r.0)
@@ -719,8 +775,60 @@ mod tests {
             ..Expect::default()
         };
         let mut p = Payload::new(&b"new"[..], Mode::Plain(None), expect);
-        assert!(s.put("bkt", "k", Vec::new(), &mut p).is_err());
+        let always = Precondition::default();
+        assert!(s.put("bkt", "k", Vec::new(), &always, &mut p).is_err());
         assert_eq!(s.get("bkt", "k").unwrap().0.size, 3);
+        assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Of many writers that all want to be first, exactly one is; and of many
+    /// that want to replace one version, exactly one does.
+    #[test]
+    fn conditional_writers_cannot_both_win() {
+        let dir = scratch("race");
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        let race = |precondition: &Precondition| {
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..8u8)
+                    .map(|n| {
+                        let (s, start) = (&s, &start);
+                        scope.spawn(move || {
+                            let data = [n; 1000];
+                            let mut p =
+                                Payload::new(&data[..], Mode::Plain(None), Expect::default());
+                            start.wait();
+                            s.put("bkt", "k", Vec::new(), precondition, &mut p)
+                                .map_err(|e| e.code)
+                                .map(|r| r.0.md5)
+                        })
+                    })
+                    .collect();
+                let results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+                let won: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+                assert_eq!(won.len(), 1, "{results:?}");
+                assert!(
+                    results
+                        .iter()
+                        .all(|r| matches!(r, Ok(_) | Err("PreconditionFailed")))
+                );
+                assert_eq!(&s.get("bkt", "k").unwrap().0.md5, won[0]);
+            });
+        };
+        for _ in 0..20 {
+            race(&Precondition {
+                if_none_match: Some("*".into()),
+                ..Precondition::default()
+            });
+            put(&s, "k", b"base").unwrap();
+            race(&Precondition {
+                if_match: Some(s.get("bkt", "k").unwrap().0.etag()),
+                ..Precondition::default()
+            });
+            s.delete("bkt", "k", &Precondition::default()).unwrap();
+        }
         assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
