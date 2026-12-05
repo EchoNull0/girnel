@@ -3,6 +3,7 @@
 //! Anything a request asks for that is not implemented is answered with
 //! `NotImplemented`; silently ignoring it could lose data or weaken a guarantee.
 
+mod cors;
 mod lifecycle;
 mod lock;
 mod multipart;
@@ -264,6 +265,7 @@ impl Service {
             });
             with_headers(Response::xml(e.status, xml))
         });
+        response = self.cross_origin(request, response);
         response = response.header("x-amz-request-id", id);
         response.header("server", "girnel")
     }
@@ -271,6 +273,11 @@ impl Service {
     fn route<R: BufRead>(&self, request: &Request, body: R) -> Result<Response> {
         let path = percent_decode(&request.path)
             .ok_or_else(|| S3Error::new(400, "InvalidURI", "Bad percent-encoding"))?;
+        if request.method == "OPTIONS" {
+            let rest = path.strip_prefix(b"/").unwrap_or(&path);
+            let bucket = rest.split(|c| *c == b'/').next().unwrap_or_default();
+            return self.preflight(request, &String::from_utf8_lossy(bucket));
+        }
         let mut query = Query::parse(&request.query)?;
         let signed = Signed {
             method: &request.method,
@@ -387,6 +394,11 @@ impl Service {
                 self.require(bucket)?;
                 self.put_bucket_tags(bucket, &read_small(payload()?)?)
             }
+            "PUT" if query.has("cors") => {
+                query.only(&["cors"])?;
+                self.require(bucket)?;
+                self.put_cors(bucket, &read_small(payload()?)?)
+            }
             "PUT" => {
                 query.only(&[])?;
                 // The only content is a region constraint, which has no effect.
@@ -415,6 +427,11 @@ impl Service {
             "DELETE" if query.has("tagging") => {
                 query.only(&["tagging"])?;
                 self.store.set_bucket_tags(bucket, Tags::default())?;
+                Ok(Response::new(204))
+            }
+            "DELETE" if query.has("cors") => {
+                query.only(&["cors"])?;
+                self.store.set_cors(bucket, Vec::new())?;
                 Ok(Response::new(204))
             }
             "DELETE" => {
@@ -450,6 +467,10 @@ impl Service {
             "GET" if query.has("tagging") => {
                 query.only(&["tagging"])?;
                 self.get_bucket_tags(bucket)
+            }
+            "GET" if query.has("cors") => {
+                query.only(&["cors"])?;
+                self.get_cors(bucket)
             }
             "GET" if query.has("versions") => self.list_versions(bucket, query),
             "GET" if query.has("uploads") => self.list_uploads(bucket, query),

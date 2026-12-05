@@ -44,6 +44,10 @@ TLS proxy in front.
   tags, read and removed. Object lock does not protect tags.
 - Tagging of buckets: up to fifty tags, which are kept and given back and have
   no other effect.
+- CORS: rules of a bucket, answers to browser preflights and the matching
+  headers on other answers, refusals included. The rules only tell browsers
+  which pages may read answers; every request but the preflight still needs a
+  signature, so a page uses presigned URLs or signs with credentials of its own.
 - Lifecycle rules: expiry of objects after days or from a date, expiry of
   noncurrent versions (keeping some newer ones if asked), removal of delete
   markers that hide nothing, and aborting unfinished multipart uploads, chosen
@@ -56,7 +60,7 @@ TLS proxy in front.
   With `--live` it does so beside a running server.
 
 Not yet: MFA delete, ACLs, policies, storage classes (and so
-lifecycle transitions), encryption, CORS, browser form uploads, Signature
+lifecycle transitions), encryption, browser form uploads, Signature
 Version 2, conditions on size or modification time of a deletion. A request that
 asks for one of these gets
 `501 NotImplemented` rather than being half obeyed.
@@ -140,7 +144,7 @@ test found this.
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
 of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
 the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
-`test_s3.py`, 345 pass today; the names are in `tools/s3tests-passing.txt`, and
+`test_s3.py`, 346 pass today; the names are in `tools/s3tests-passing.txt`, and
 losing one of them is an error. (Three more, of the `x-amz-expiration` header, pass
 on a server with days of normal length.) Most of the rest exercise features listed above
 as missing.

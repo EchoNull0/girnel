@@ -91,7 +91,12 @@ directory. Linux is unchanged: there `fsync` is left to the file system.
 ## Open
 
 - Renames happen one at a time under one lock. A small program outside Girnel
-  suggests this limits small writes on the internal SSD while a flush is under
-  way; not yet changed.
+  suggested this limited small writes on the internal SSD; moving the rename out
+  of the lock in an experimental build gained nothing (4 KiB, 16 concurrent:
+  307 objects/s before, 298 and 294 after), so it stays.
+- A 10 second sample of the server under 1 MiB writes (internal SSD, 16
+  concurrent, 189 objects/s) found about 3.3 s of MD5 (needed for the ETag) and
+  1.7 s of SHA-256 across all threads. Most other samples were threads waiting
+  or in system calls. The `md-5` crate has no assembly for 64-bit ARM.
 - Not measured: Linux, a network between client and server, many objects,
   listing, long runs, power loss.

@@ -615,6 +615,64 @@ def wait_for(done, seconds=15):
         time.sleep(0.2)
 
 
+def cors(server):
+    """Rules for browsers; returns a check to make after a restart."""
+    s3 = server.client()
+    b = {"Bucket": "demo"}
+    def send(method, path, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+        c.request(method, path, headers={n.replace("_", "-"): v for n, v in headers.items()})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}
+    page = "https://app.example"
+    ask = {"Origin": page, "Access_Control_Request_Method": "PUT"}
+    expect("NoSuchCORSConfiguration", s3.get_bucket_cors, **b)
+    assert send("OPTIONS", "/demo/k", **ask)[0] == 403
+    assert send("OPTIONS", "/no-bucket/k", **ask)[0] == 403
+    assert send("OPTIONS", "/demo/k", Origin=page)[0] == 400
+    rules = [{"ID": "app", "AllowedOrigins": ["https://*.example"], "AllowedMethods": ["PUT", "HEAD"],
+              "AllowedHeaders": ["content-*", "X-Amz-Date"], "ExposeHeaders": ["ETag"],
+              "MaxAgeSeconds": 600},
+             {"AllowedOrigins": ["*"], "AllowedMethods": ["GET"]}]
+    s3.put_bucket_cors(CORSConfiguration={"CORSRules": rules}, **b)
+    def check(s3):
+        assert s3.get_bucket_cors(Bucket="demo")["CORSRules"] == rules
+    check(s3)
+    status, h = send("OPTIONS", "/demo/k", Access_Control_Request_Headers="Content-Type, x-amz-date", **ask)
+    assert status == 200, status
+    assert h["access-control-allow-origin"] == page and h["access-control-allow-credentials"] == "true"
+    assert h["access-control-allow-methods"] == "PUT, HEAD"
+    assert h["access-control-allow-headers"] == "content-type, x-amz-date"
+    assert h["access-control-max-age"] == "600" and h["access-control-expose-headers"] == "ETag"
+    assert send("OPTIONS", "/demo/k", Access_Control_Request_Headers="authorization", **ask)[0] == 403
+    assert send("OPTIONS", "/demo", Origin="http://app.example", Access_Control_Request_Method="PUT")[0] == 403
+    status, h = send("OPTIONS", "/demo", Origin="null", Access_Control_Request_Method="GET")
+    assert (status, h["access-control-allow-origin"]) == (200, "*")
+    assert "access-control-allow-credentials" not in h
+    # The rules grant no access: an unsigned request is refused, readably.
+    status, h = send("GET", "/demo/a", Origin=page)
+    assert (status, h["access-control-allow-origin"]) == (403, "*")
+    status, h = send("PUT", "/demo/a", Origin=page, Content_Length="0")
+    assert (status, h["access-control-allow-origin"]) == (403, page)
+    assert "access-control-allow-origin" not in send("DELETE", "/demo/a", Origin=page)[1]
+    assert "access-control-allow-origin" not in send("GET", "/demo/a")[1]
+    # A signed request from a page, as through a presigned URL.
+    url = urllib.parse.urlsplit(server.client(signature="s3v4").generate_presigned_url(
+        "get_object", Params={"Bucket": "demo", "Key": "a"}, ExpiresIn=60))
+    status, h = send("GET", url.path + "?" + url.query, Origin=page)
+    assert (status, h["access-control-allow-origin"]) == (200, "*")
+    expect("InvalidRequest", s3.put_bucket_cors, CORSConfiguration={
+        "CORSRules": [{"AllowedOrigins": ["*"], "AllowedMethods": ["PATCH"]}]}, **b)
+    check(s3)
+    s3.put_bucket_cors(CORSConfiguration={"CORSRules": rules[1:]}, **b)
+    s3.delete_bucket_cors(**b)
+    expect("NoSuchCORSConfiguration", s3.get_bucket_cors, **b)
+    s3.put_bucket_cors(CORSConfiguration={"CORSRules": rules}, **b)
+    return check
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     data = tempfile.mkdtemp(prefix="girnel-sdk-")
@@ -685,6 +743,7 @@ def main():
         versioning(s3)
         locked = object_lock(s3)
         tagged = tagging(s3, server)
+        shared = cors(server)
 
         c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
         c.request("PUT", "/demo/anon", body=b"x")
@@ -705,6 +764,7 @@ def main():
         s3 = server.client()
         unlock(s3, locked)
         tagged(s3)
+        shared(s3)
         assert s3.get_object(Bucket="demo", Key="big")["Body"].read() == big
         everything = [o["Key"] for o in s3.list_objects(Bucket="demo")["Contents"]]
         assert sorted(everything) == sorted(keys + ["big", "empty"])

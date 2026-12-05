@@ -13,6 +13,7 @@
 //! DIR/buckets/NAME/lifecycle    lifecycle rules, if any (see `lifecycle`)
 //! DIR/buckets/NAME/tags/        changed tags (see `tags`)
 //! DIR/buckets/NAME/bucket-tags  tags of the bucket, if any
+//! DIR/buckets/NAME/cors         CORS rules, if any (see `cors`)
 //! ```
 //!
 //! An object file is the data followed by its metadata and a fixed footer, so
@@ -21,6 +22,7 @@
 //! Everything is flushed before a request is answered (see `flush`).
 
 mod condition;
+mod cors;
 mod flush;
 mod lifecycle;
 mod lock;
@@ -30,6 +32,7 @@ mod verify;
 mod version;
 
 pub use condition::{Precondition, etag_listed};
+pub use cors::CorsRule;
 pub use lifecycle::{Clock, DAY, Expiration, Form, Noncurrent, Rule, Scope, Swept};
 pub use lock::{LockConfig, ObjectLock, Period, Retention, RetentionMode};
 
@@ -250,6 +253,7 @@ struct Bucket {
     /// Empty if the bucket has no lifecycle.
     lifecycle: Vec<Rule>,
     tags: Tags,
+    cors: Vec<CorsRule>,
     objects: BTreeMap<String, Versions>,
 }
 
@@ -423,6 +427,7 @@ impl Store {
                 lock: locked.then(LockConfig::default),
                 lifecycle: Vec::new(),
                 tags: Tags::default(),
+                cors: Vec::new(),
                 objects: BTreeMap::new(),
             },
         );
@@ -652,6 +657,7 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         lock,
         lifecycle: lifecycle::read(dir)?,
         tags: tags::read_bucket(dir)?,
+        cors: cors::read(dir)?,
         objects,
     })
 }
