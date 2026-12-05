@@ -11,15 +11,15 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::io::{self, BufRead, Read};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::Sleep;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
 
 const MAX_CONNECTIONS: usize = 256;
 /// Open files one connection may need: its socket, and what its request has
@@ -36,6 +36,107 @@ const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LEFTOVER_BYTES: u64 = 256 << 20;
 const LEFTOVER_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_CHUNK: usize = 128 * 1024;
+/// How long a connection with nothing in progress is left alone, when all places
+/// are taken and another client waits for one.
+const IDLE_GRACE: Duration = Duration::from_secs(5);
+
+/// What a connection is doing, to tell which one can be closed to make room.
+struct Activity {
+    state: Mutex<State>,
+    /// Asks the connection to close, if it is still idle.
+    close: Notify,
+}
+
+struct State {
+    /// A request is being handled, or its answer handed over.
+    answering: bool,
+    /// The end of an answer may still be waiting to be written.
+    unflushed: bool,
+    /// What is left of a body is being thrown away.
+    discarding: bool,
+    /// When it last had none of the above to do.
+    since: Instant,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Activity {
+            state: Mutex::new(State {
+                answering: false,
+                unflushed: false,
+                discarding: false,
+                since: Instant::now(),
+            }),
+            close: Notify::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Since when nothing has been in progress: no request, only the wait for
+    /// one, or for the rest of its headers.
+    fn idle_since(&self) -> Option<Instant> {
+        let s = self.state();
+        (!s.answering && !s.unflushed && !s.discarding).then_some(s.since)
+    }
+
+    fn asked(&self) {
+        self.state().answering = true;
+    }
+
+    fn answered(&self) {
+        let mut s = self.state();
+        s.answering = false;
+        s.unflushed = true;
+        s.since = Instant::now();
+    }
+
+    fn flushed(&self) {
+        let mut s = self.state();
+        if s.unflushed && !s.answering {
+            s.unflushed = false;
+            s.since = Instant::now();
+        }
+    }
+
+    fn discarding(&self, on: bool) {
+        let mut s = self.state();
+        s.discarding = on;
+        s.since = Instant::now();
+    }
+}
+
+/// Asks the connection that has been idle longest, and for long enough, to close.
+fn make_room(connections: &[Weak<Activity>]) {
+    let longest = connections
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter_map(|c| c.idle_since().map(|since| (since, c)))
+        .filter(|(since, _)| since.elapsed() >= IDLE_GRACE)
+        .min_by_key(|(since, _)| *since);
+    if let Some((_, connection)) = longest {
+        connection.close.notify_one();
+    }
+}
+
+/// Serves a connection until it ends, or until it is asked to close and has
+/// nothing in progress.
+async fn unless_closed(connection: impl Future, activity: &Activity) {
+    tokio::pin!(connection);
+    loop {
+        tokio::select! {
+            _ = &mut connection => return,
+            () = activity.close.notified() => {
+                // It may have got a request since it was chosen.
+                if activity.idle_since().is_some() {
+                    return;
+                }
+            }
+        }
+    }
+}
 
 /// A connection that fails when writing to it makes no progress for too long,
 /// so that a client that stops reading does not keep its place for ever.
@@ -44,14 +145,16 @@ struct Impatient<S> {
     patience: Duration,
     /// Runs while a write is waiting.
     waiting: Option<Pin<Box<Sleep>>>,
+    activity: Arc<Activity>,
 }
 
 impl<S> Impatient<S> {
-    fn new(stream: S, patience: Duration) -> Self {
+    fn new(stream: S, patience: Duration, activity: Arc<Activity>) -> Self {
         Impatient {
             stream,
             patience,
             waiting: None,
+            activity,
         }
     }
 
@@ -106,6 +209,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Impatient<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let done = Pin::new(&mut self.stream).poll_flush(cx);
+        // hyper flushes the stream once its own buffer has been written.
+        if matches!(done, Poll::Ready(Ok(()))) {
+            self.activity.flushed();
+        }
         self.limit(cx, done)
     }
 
@@ -215,6 +322,34 @@ impl Body for Reply {
     }
 }
 
+/// An answer on its way out. hyper drops it once it has taken all of it.
+struct Outgoing {
+    reply: Reply,
+    activity: Arc<Activity>,
+}
+
+impl Body for Outgoing {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        Pin::new(&mut self.reply).poll_frame(cx)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.reply.size_hint()
+    }
+}
+
+impl Drop for Outgoing {
+    fn drop(&mut self) {
+        self.activity.answered();
+    }
+}
+
 fn plain(status: u16) -> hyper::Response<Reply> {
     let mut r = hyper::Response::new(Reply::Bytes(None));
     *r.status_mut() = status.try_into().unwrap_or_default();
@@ -224,6 +359,7 @@ fn plain(status: u16) -> hyper::Response<Reply> {
 async fn respond(
     service: Arc<Service>,
     slot: Arc<OwnedSemaphorePermit>,
+    activity: Arc<Activity>,
     request: hyper::Request<Incoming>,
 ) -> hyper::Response<Reply> {
     let (head, body) = request.into_parts();
@@ -252,13 +388,8 @@ async fn respond(
     let empty = body.is_end_stream();
     if let Some(name) = unreadable {
         let error = S3Error::invalid_argument(format!("The value of header {name} is not UTF-8"));
-        return finish(
-            service.refuse(&request, error),
-            body,
-            expects,
-            empty,
-            expects,
-        );
+        let response = service.refuse(&request, error);
+        return finish(response, body, &activity, expects, empty, expects);
     }
     let wanted = Arc::new(AtomicBool::new(false));
     let reader = BodyReader {
@@ -279,12 +410,13 @@ async fn respond(
     };
     // A body that waits for a `100 Continue` that never went out stays unsent.
     let unsent = expects && !wanted.load(Ordering::Relaxed);
-    finish(response, body, expects, empty, unsent)
+    finish(response, body, &activity, expects, empty, unsent)
 }
 
 fn finish(
     response: Response,
     body: Incoming,
+    activity: &Arc<Activity>,
     expects: bool,
     empty: bool,
     unsent: bool,
@@ -304,7 +436,12 @@ fn finish(
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     if !unsent && !body.is_end_stream() {
-        tokio::spawn(discard(body));
+        let activity = activity.clone();
+        activity.discarding(true);
+        tokio::spawn(async move {
+            discard(body).await;
+            activity.discarding(false);
+        });
     }
     *out.body_mut() = match response.content {
         Content::Empty => Reply::Bytes(None),
@@ -355,12 +492,8 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
         );
     }
     let slots = Arc::new(Semaphore::new(most));
+    let mut open: Vec<Weak<Activity>> = Vec::new();
     loop {
-        let slot = slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(io::Error::other)?;
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(e) => {
@@ -369,27 +502,48 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
                 continue;
             }
         };
+        // When all places are taken, this one waits for a place, and the
+        // others wait to be accepted.
+        let slot = loop {
+            if let Ok(slot) = slots.clone().try_acquire_owned() {
+                break slot;
+            }
+            make_room(&open);
+            let freed = slots.clone().acquire_owned();
+            if let Ok(slot) = tokio::time::timeout(Duration::from_millis(100), freed).await {
+                break slot.map_err(io::Error::other)?;
+            }
+        };
         let _ = stream.set_nodelay(true);
         let service = service.clone();
         // Held by the connection and by each request being handled, which goes
         // on, with its files open, if the client leaves in the middle of it.
         let slot = Arc::new(slot);
+        let activity = Arc::new(Activity::new());
+        open.retain(|c| c.strong_count() > 0);
+        open.push(Arc::downgrade(&activity));
         tokio::spawn(async move {
             let held = slot.clone();
+            let this = activity.clone();
             let handler = service_fn(move |request| {
                 let service = service.clone();
                 let held = held.clone();
-                async move { Ok::<_, std::convert::Infallible>(respond(service, held, request).await) }
+                let activity = this.clone();
+                activity.asked();
+                async move {
+                    let response = respond(service, held, activity.clone(), request).await;
+                    Ok::<_, std::convert::Infallible>(
+                        response.map(|reply| Outgoing { reply, activity }),
+                    )
+                }
             });
-            // Errors here are clients going away or speaking nonsense.
-            let _ = hyper::server::conn::http1::Builder::new()
+            let stream = Impatient::new(stream, WRITE_IDLE_TIMEOUT, activity.clone());
+            let connection = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_TIMEOUT)
-                .serve_connection(
-                    TokioIo::new(Impatient::new(stream, WRITE_IDLE_TIMEOUT)),
-                    handler,
-                )
-                .await;
+                .serve_connection(TokioIo::new(stream), handler);
+            // Errors here are clients going away or speaking nonsense.
+            unless_closed(connection, &activity).await;
             drop(slot);
         });
     }
@@ -410,6 +564,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_connection_with_nothing_to_do_is_idle() {
+        let activity = Activity::new();
+        assert!(activity.idle_since().is_some());
+        activity.asked();
+        activity.flushed();
+        assert!(activity.idle_since().is_none());
+        activity.discarding(true);
+        activity.answered();
+        assert!(activity.idle_since().is_none());
+        activity.flushed();
+        assert!(activity.idle_since().is_none());
+        activity.discarding(false);
+        assert!(activity.idle_since().is_some());
+    }
+
+    #[test]
     fn writing_gives_up_on_a_reader_that_stops() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -418,7 +588,7 @@ mod tests {
         runtime.block_on(async {
             let patience = Duration::from_millis(200);
             let (near, mut far) = tokio::io::duplex(16);
-            let mut near = Impatient::new(near, patience);
+            let mut near = Impatient::new(near, patience, Arc::new(Activity::new()));
             // A reader that is slow, but never for as long as the patience,
             // takes all of it, though that lasts longer.
             let reader = tokio::spawn(async move {
