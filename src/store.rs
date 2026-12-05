@@ -5,6 +5,7 @@
 //! DIR/tmp/                      uploads in progress; emptied at start
 //! DIR/buckets/NAME/created      creation time, milliseconds
 //! DIR/buckets/NAME/objects/H    one file per object, H = hex SHA-256 of the key
+//! DIR/buckets/NAME/uploads/ID/  multipart uploads in progress
 //! ```
 //!
 //! An object file is the data followed by its metadata and a fixed footer, so
@@ -12,19 +13,24 @@
 //! database: the key index is rebuilt from the object files at start.
 //! Everything is flushed before a request is answered.
 
-use crate::body::{Digests, Payload};
+mod multipart;
+
+pub use multipart::{Chosen, MAX_PARTS, PartInfo, Upload};
+
+use crate::body::{Digests, Expect, Mode, Payload};
 use crate::error::{Result, S3Error};
 use crate::util::{hex, now_ms, sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-const MAGIC: &[u8; 8] = b"GIRNEL01";
+const MAGIC: &[u8; 8] = b"GIRNEL02";
 const FOOTER: u64 = 4 + 32 + 8;
-const MAX_META: u64 = 64 * 1024;
+/// Room for the part sizes of an object with the most parts.
+const MAX_META: u64 = 160 * 1024;
 pub const MAX_OBJECT: u64 = 5 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,11 +42,13 @@ pub struct Meta {
     pub sha256: [u8; 32],
     /// Stored response headers (lower-case names), e.g. `content-type`.
     pub headers: Vec<(String, String)>,
+    /// Sizes of the parts of a multipart upload; empty for a plain object.
+    pub parts: Vec<u64>,
 }
 
 impl Meta {
     pub fn etag(&self) -> String {
-        format!("\"{}\"", hex(&self.md5))
+        etag(&self.md5, self.parts.len())
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -58,6 +66,10 @@ impl Meta {
         for (n, v) in &self.headers {
             text(&mut out, n);
             text(&mut out, v);
+        }
+        out.extend((self.parts.len() as u32).to_le_bytes());
+        for size in &self.parts {
+            out.extend(size.to_le_bytes());
         }
         out
     }
@@ -86,6 +98,11 @@ impl Meta {
         for _ in 0..count {
             headers.push((text(b)?, text(b)?));
         }
+        let count = u32::from_le_bytes(array(b)?);
+        let mut parts = Vec::new();
+        for _ in 0..count {
+            parts.push(u64::from_le_bytes(array(b)?));
+        }
         b.is_empty().then_some(Meta {
             key,
             size,
@@ -93,7 +110,17 @@ impl Meta {
             md5,
             sha256,
             headers,
+            parts,
         })
+    }
+}
+
+/// The ETag of data with digest `md5`; for a multipart object, `md5` is the
+/// digest of the digests of its `parts` parts.
+pub fn etag(md5: &[u8; 16], parts: usize) -> String {
+    match parts {
+        0 => format!("\"{}\"", hex(md5)),
+        n => format!("\"{}-{n}\"", hex(md5)),
     }
 }
 
@@ -135,6 +162,13 @@ pub struct Entry {
     pub size: u64,
     pub modified: u64,
     pub md5: [u8; 16],
+    pub parts: usize,
+}
+
+impl Entry {
+    pub fn etag(&self) -> String {
+        etag(&self.md5, self.parts)
+    }
 }
 
 impl From<&Meta> for Entry {
@@ -143,6 +177,7 @@ impl From<&Meta> for Entry {
             size: m.size,
             modified: m.modified,
             md5: m.md5,
+            parts: m.parts.len(),
         }
     }
 }
@@ -154,7 +189,36 @@ struct Bucket {
 
 pub struct Listing {
     pub objects: Vec<(String, Entry)>,
+    /// Keys rolled up at the delimiter.
+    pub prefixes: Vec<String>,
     pub truncated: bool,
+    /// The last key or rolled-up prefix returned: where the next page starts.
+    pub last: Option<String>,
+}
+
+/// The prefix under which a delimited listing rolls `key` up, if it does.
+pub fn rolled_up<'a>(key: &'a str, prefix: &str, delimiter: &str) -> Option<&'a str> {
+    if delimiter.is_empty() {
+        return None;
+    }
+    let at = key.get(prefix.len()..)?.find(delimiter)?;
+    Some(&key[..prefix.len() + at + delimiter.len()])
+}
+
+/// The least string greater than every string that starts with `prefix`.
+fn beyond(prefix: &str) -> Option<String> {
+    let mut s = prefix.to_string();
+    while let Some(c) = s.pop() {
+        let next = match c {
+            '\u{d7ff}' => Some('\u{e000}'),
+            c => char::from_u32(c as u32 + 1),
+        };
+        if let Some(next) = next {
+            s.push(next);
+            return Some(s);
+        }
+    }
+    None
 }
 
 pub struct Store {
@@ -180,7 +244,9 @@ struct Temp(PathBuf);
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if fs::remove_file(&self.0).is_err() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -340,22 +406,8 @@ impl Store {
         if !self.has_bucket(bucket) {
             return Err(S3Error::no_such_bucket());
         }
-        let temp = self.temp();
-        let mut file = File::create_new(&temp.0)?;
-        let mut chunk = vec![0u8; 256 * 1024];
-        let mut written = 0u64;
-        loop {
-            let n = payload.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            written += n as u64;
-            if written > MAX_OBJECT {
-                return Err(S3Error::new(400, "EntityTooLarge", "Object too large"));
-            }
-            file.write_all(&chunk[..n])?;
-        }
-        let digests = payload.digests()?;
+        let mut staged = self.stage()?;
+        let digests = staged.fill(payload, MAX_OBJECT)?;
         let meta = Meta {
             key: key.to_string(),
             size: digests.length,
@@ -363,32 +415,69 @@ impl Store {
             md5: digests.md5,
             sha256: digests.sha256,
             headers,
+            parts: Vec::new(),
         };
-        let raw = meta.encode();
-        if raw.len() as u64 > MAX_META {
-            return Err(S3Error::new(
-                400,
-                "MetadataTooLarge",
-                "Metadata is too large",
+        staged.seal(&meta)?;
+        self.commit(bucket, &staged, &meta)?;
+        Ok((meta, digests))
+    }
+
+    /// Copies an object, or replaces its headers when `headers` is given.
+    pub fn copy(
+        &self,
+        from: (&str, &str),
+        to: (&str, &str),
+        headers: Option<Vec<(String, String)>>,
+        check: impl FnOnce(&Meta) -> Result<()>,
+    ) -> Result<Meta> {
+        let (source, file) = self.get(from.0, from.1)?;
+        check(&source)?;
+        if !self.has_bucket(to.0) {
+            return Err(S3Error::no_such_bucket());
+        }
+        if source.size > MAX_OBJECT {
+            return Err(S3Error::invalid_request(
+                "The copy source is larger than 5 GiB; copy it in parts",
             ));
         }
-        file.write_all(&raw)?;
-        file.write_all(&(raw.len() as u32).to_le_bytes())?;
-        file.write_all(&sha256(&raw))?;
-        file.write_all(MAGIC)?;
-        file.sync_all()?;
+        let mut staged = self.stage()?;
+        let digests = staged.fill(&mut reread(file, source.size), MAX_OBJECT)?;
+        if digests.sha256 != source.sha256 {
+            return Err(S3Error::internal("the copy source is damaged"));
+        }
+        let meta = Meta {
+            key: to.1.to_string(),
+            size: digests.length,
+            modified: now_ms(),
+            md5: digests.md5,
+            sha256: digests.sha256,
+            headers: headers.unwrap_or(source.headers),
+            parts: Vec::new(),
+        };
+        staged.seal(&meta)?;
+        self.commit(to.0, &staged, &meta)?;
+        Ok(meta)
+    }
 
+    fn stage(&self) -> Result<Staged> {
+        let temp = self.temp();
+        let file = File::create_new(&temp.0)?;
+        Ok(Staged { temp, file })
+    }
+
+    /// Makes a sealed file the object named in its metadata.
+    fn commit(&self, bucket: &str, staged: &Staged, meta: &Meta) -> Result<()> {
         let objects = self.bucket_dir(bucket).join("objects");
         {
             let mut buckets = self.lock();
             let b = buckets
                 .get_mut(bucket)
                 .ok_or_else(S3Error::no_such_bucket)?;
-            fs::rename(&temp.0, objects.join(object_name(key)))?;
-            b.objects.insert(key.to_string(), Entry::from(&meta));
+            fs::rename(&staged.temp.0, objects.join(object_name(&meta.key)))?;
+            b.objects.insert(meta.key.clone(), Entry::from(meta));
         }
         sync_if_present(&objects)?;
-        Ok((meta, digests))
+        Ok(())
     }
 
     /// The metadata of an object and its file, positioned at the data.
@@ -431,28 +520,130 @@ impl Store {
         Ok(())
     }
 
-    /// Up to `max` objects whose keys start with `prefix` and sort after `after`.
-    pub fn list(&self, bucket: &str, prefix: &str, after: &str, max: usize) -> Result<Listing> {
+    /// Up to `max` objects and rolled-up prefixes under `prefix` that sort
+    /// after `after`.
+    pub fn list(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        after: &str,
+        max: usize,
+    ) -> Result<Listing> {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let buckets = self.lock();
         let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
-        let from = if after >= prefix {
-            Excluded(after)
+        let mut from = if after >= prefix {
+            Excluded(after.to_string())
         } else {
-            Included(prefix)
+            Included(prefix.to_string())
         };
-        let mut matching = b
-            .objects
-            .range::<str, _>((from, Unbounded))
-            .take_while(|(k, _)| k.starts_with(prefix));
-        let objects: Vec<_> = matching
-            .by_ref()
-            .take(max)
-            .map(|(k, e)| (k.clone(), e.clone()))
-            .collect();
-        let truncated = max > 0 && matching.next().is_some();
-        Ok(Listing { objects, truncated })
+        let mut out = Listing {
+            objects: Vec::new(),
+            prefixes: Vec::new(),
+            truncated: false,
+            last: None,
+        };
+        let mut count = 0;
+        'seek: loop {
+            let start = match &from {
+                Excluded(s) => Excluded(s.as_str()),
+                Included(s) => Included(s.as_str()),
+                Unbounded => Unbounded,
+            };
+            for (key, entry) in b.objects.range::<str, _>((start, Unbounded)) {
+                if !key.starts_with(prefix) {
+                    break 'seek;
+                }
+                let group = rolled_up(key, prefix, delimiter);
+                // A prefix at or before the marker was on an earlier page.
+                let seen = group.is_some_and(|g| g <= after);
+                if !seen {
+                    if count == max {
+                        out.truncated = max > 0;
+                        break 'seek;
+                    }
+                    count += 1;
+                    out.last = Some(group.unwrap_or(key).to_string());
+                }
+                match group {
+                    None => out.objects.push((key.clone(), entry.clone())),
+                    Some(g) => {
+                        if !seen {
+                            out.prefixes.push(g.to_string());
+                        }
+                        // Jump over everything else under this prefix.
+                        match beyond(g) {
+                            Some(next) => from = Included(next),
+                            None => break 'seek,
+                        }
+                        continue 'seek;
+                    }
+                }
+            }
+            break;
+        }
+        Ok(out)
     }
+}
+
+/// A file being written under `tmp/`.
+struct Staged {
+    temp: Temp,
+    file: File,
+}
+
+impl Staged {
+    /// Appends the whole payload, of at most `max` bytes.
+    fn fill<R: BufRead>(&mut self, payload: &mut Payload<R>, max: u64) -> Result<Digests> {
+        let mut chunk = vec![0u8; 256 * 1024];
+        let mut written = 0u64;
+        loop {
+            let n = payload.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > max {
+                return Err(S3Error::new(400, "EntityTooLarge", "Object too large"));
+            }
+            self.file.write_all(&chunk[..n])?;
+        }
+        payload.digests()
+    }
+
+    /// Appends the metadata and flushes.
+    fn seal(&mut self, meta: &Meta) -> Result<()> {
+        seal(&mut self.file, meta)
+    }
+}
+
+/// Appends the metadata and footer to a file holding the data, and flushes.
+fn seal(file: &mut File, meta: &Meta) -> Result<()> {
+    let raw = meta.encode();
+    if raw.len() as u64 > MAX_META {
+        return Err(S3Error::new(
+            400,
+            "MetadataTooLarge",
+            "Metadata is too large",
+        ));
+    }
+    file.write_all(&raw)?;
+    file.write_all(&(raw.len() as u32).to_le_bytes())?;
+    file.write_all(&sha256(&raw))?;
+    file.write_all(MAGIC)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// `length` bytes of a stored file as a payload.
+fn reread(file: File, length: u64) -> Payload<BufReader<Take<File>>> {
+    let expect = Expect {
+        length: Some(length),
+        ..Expect::default()
+    };
+    let source = BufReader::with_capacity(256 * 1024, file.take(length));
+    Payload::new(source, Mode::Plain(None), expect)
 }
 
 fn object_name(key: &str) -> String {
@@ -471,7 +662,6 @@ fn sync_if_present(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body::{Expect, Mode};
 
     pub fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("girnel-test-{}-{name}", std::process::id()));
@@ -502,15 +692,15 @@ mod tests {
         assert!(Store::open(&dir).is_err(), "second process must be refused");
         drop(s);
         let s = Store::open(&dir).unwrap();
-        let keys: Vec<_> = s.list("bkt", "", "", 100).unwrap().objects;
+        let keys: Vec<_> = s.list("bkt", "", "", "", 100).unwrap().objects;
         let keys: Vec<_> = keys.iter().map(|k| k.0.as_str()).collect();
         assert_eq!(keys, ["../x", "A", "a", "a/", "a/b", "ü"]);
         let (meta, mut file) = s.get("bkt", "a/b").unwrap();
         let mut data = vec![0; meta.size as usize];
         file.read_exact(&mut data).unwrap();
         assert_eq!(data, b"a/b");
-        assert_eq!(s.list("bkt", "a", "a", 1).unwrap().objects[0].0, "a/");
-        assert!(s.list("bkt", "a", "a", 1).unwrap().truncated);
+        assert_eq!(s.list("bkt", "a", "", "a", 1).unwrap().objects[0].0, "a/");
+        assert!(s.list("bkt", "a", "", "a", 1).unwrap().truncated);
         assert_eq!(s.delete_bucket("bkt").unwrap_err().code, "BucketNotEmpty");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -547,6 +737,64 @@ mod tests {
         assert_eq!(s.get("bkt", "k").unwrap_err().code, "NoSuchKey");
         assert_eq!(s.delete_bucket("bkt").unwrap_err().code, "BucketNotEmpty");
         assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Paging a delimited listing must give what grouping all keys gives.
+    #[test]
+    fn delimited_paging() {
+        let dir = scratch("delimited");
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        let keys = [
+            "a",
+            "a/",
+            "a/1",
+            "a/2",
+            "a0",
+            "b/c/d",
+            "b/c/e",
+            "b/f",
+            "c//",
+            "d\u{d7ff}x",
+            "d\u{d7ff}y",
+            "e\u{10ffff}1",
+            "e\u{10ffff}2",
+            "f",
+            "//x",
+        ];
+        for key in keys {
+            put(&s, key, b"").unwrap();
+        }
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable();
+        for delimiter in ["", "/", "\u{d7ff}", "\u{10ffff}", "c/", "zz"] {
+            for prefix in ["", "a", "a/", "b/", "b/c", "z"] {
+                let mut want: Vec<&str> = sorted
+                    .iter()
+                    .filter(|k| k.starts_with(prefix))
+                    .map(|k| rolled_up(k, prefix, delimiter).unwrap_or(k))
+                    .collect();
+                want.dedup();
+                for max in 1..5 {
+                    let (mut got, mut after) = (Vec::new(), String::new());
+                    loop {
+                        let page = s.list("bkt", prefix, delimiter, &after, max).unwrap();
+                        let mut items: Vec<String> =
+                            page.objects.into_iter().map(|o| o.0).collect();
+                        items.extend(page.prefixes);
+                        items.sort_unstable();
+                        assert!(items.len() <= max);
+                        got.extend(items);
+                        if !page.truncated {
+                            break;
+                        }
+                        after = page.last.unwrap();
+                    }
+                    assert_eq!(got, want, "{prefix:?} {delimiter:?} {max}");
+                }
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

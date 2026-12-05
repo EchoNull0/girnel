@@ -17,21 +17,37 @@ TLS proxy in front.
   bodies; `x-amz-content-sha256`, `Content-MD5` and CRC32 checksums are checked.
 - Buckets: create, delete, head, list.
 - Objects: put (up to 5 GiB), get, head, delete, batch delete, user metadata.
-- Listing with prefix and paging (V1, V2, and versions of an unversioned bucket).
+- Reading ranges and single parts; `If-Match`, `If-None-Match` and the date
+  conditions on reads and on copy sources.
+- Copying objects, keeping or replacing their metadata.
+- Multipart upload: create, upload and copy parts, list, complete, abort. Large
+  transfers by the AWS SDK for Python work.
+- Listing with prefix, delimiter and paging (V1, V2, in-progress uploads, and
+  versions of an unversioned bucket).
 
-Not yet: delimiters in listings, multipart upload, ranges, copy, conditional
-requests, presigned URLs, versioning, object lock, lifecycle, ACLs, policies,
-encryption. A request that asks for one of these gets `501 NotImplemented`
-rather than being half obeyed. Large uploads by SDK "transfer managers" use
-multipart and therefore fail for now.
+Not yet: conditional writes and deletions, presigned URLs, checksums other than
+CRC32, returning checksums on reads, versioning, object lock, lifecycle, ACLs,
+policies, tagging, encryption. A request that asks for one of these gets
+`501 NotImplemented` rather than being half obeyed.
 
 ## Storage
 
 Each object is one file holding its data and metadata, written aside, flushed,
 and renamed into place before the request is answered. There is no separate
 metadata database; the key index is rebuilt from the files at start. Keys are
-hashed into file names, so `a` and `a/b` can both exist. Data checksums are
-stored but not yet re-verified on reads.
+hashed into file names, so `a` and `a/b` can both exist.
+
+Known limits:
+
+- Data checksums are stored and checked when data is copied or parts are joined,
+  but not yet on ordinary reads.
+- Completing a multipart upload writes the whole object again, so it needs the
+  free space twice for a moment, and a very large one may outlast a client's
+  timeout.
+- Unfinished multipart uploads stay until they are aborted.
+- The on-disk format may still change without a migration.
+- One account, no TLS, the whole key index in memory.
+- Resistance to power loss has not been tested.
 
 ## Tests
 
@@ -42,7 +58,7 @@ stored but not yet re-verified on reads.
 The last one runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
 of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
 the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
-`test_s3.py`, 116 pass today; the names are in `tools/s3tests-passing.txt`, and
+`test_s3.py`, 210 pass today; the names are in `tools/s3tests-passing.txt`, and
 losing one of them is an error. Most of the rest exercise features listed above
 as missing.
 

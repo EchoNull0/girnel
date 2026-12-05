@@ -173,6 +173,29 @@ pub fn parse_amz_date(s: &str) -> Option<i64> {
     Some(days_from_civil(i64::from(y), m, d) * 86400 + i64::from(h * 3600 + mi * 60 + se))
 }
 
+/// Parses the date form HTTP prefers, `Fri, 24 May 2013 00:00:00 GMT`, into
+/// seconds since the epoch.
+pub fn parse_http_date(s: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let fields: Vec<&str> = s.split_ascii_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = fields[..] else {
+        return None;
+    };
+    let month = MONTHS.iter().position(|m| *m == month)? as u32 + 1;
+    if day.len() != 2 || year.len() != 4 || time.len() != 8 {
+        return None;
+    }
+    let compact = format!(
+        "{year}{month:02}{day}T{}{}{}Z",
+        time.get(0..2)?,
+        time.get(3..5)?,
+        time.get(6..8)?
+    );
+    parse_amz_date(&compact)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +209,11 @@ mod tests {
             "Fri, 24 May 2013 00:00:00 GMT"
         );
         assert_eq!(http_date(951_782_400_000), "Tue, 29 Feb 2000 00:00:00 GMT");
+        assert_eq!(
+            parse_http_date("Fri, 24 May 2013 00:00:00 GMT"),
+            Some(1_369_353_600)
+        );
+        assert_eq!(parse_http_date("yesterday"), None);
     }
 
     #[test]

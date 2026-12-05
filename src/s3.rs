@@ -3,16 +3,20 @@
 //! Anything a request asks for that is not implemented is answered with
 //! `NotImplemented`; silently ignoring it could lose data or weaken a guarantee.
 
+mod multipart;
+mod transfer;
+
 use crate::auth::{self, Credentials, Signed};
 use crate::body::{self, Expect, Payload};
 use crate::error::{Result, S3Error};
-use crate::store::{Entry, MAX_OBJECT, Store};
+use crate::store::{Entry, MAX_OBJECT, Store, rolled_up};
 use crate::util::{base64_decode, hex, http_date, iso8601, now_ms, percent_decode, uri_encode};
 use crate::xml::Xml;
 use std::fs::File;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 
-const MAX_XML_BODY: u64 = 2 * 1024 * 1024;
+/// Room for a completion listing the most parts, with their checksums.
+const MAX_XML_BODY: u64 = 4 * 1024 * 1024;
 const MAX_KEY: usize = 1024;
 const MAX_USER_METADATA: usize = 2048;
 const MAX_KEYS: usize = 1000;
@@ -129,16 +133,22 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
-    fn refuse_unsupported(&self) -> Result<()> {
+    /// `read` and `write` say that the request reads or writes an object,
+    /// where ranges and copy sources have a meaning.
+    fn refuse_unsupported(&self, read: bool, write: bool) -> Result<()> {
         for (name, value) in &self.headers {
             let unsupported = match name.as_str() {
-                "range"
-                | "if-match"
-                | "if-none-match"
-                | "if-modified-since"
-                | "if-unmodified-since"
-                | "x-amz-copy-source"
-                | "x-amz-tagging"
+                "range" => !read,
+                "x-amz-copy-source" | "x-amz-copy-source-range" => !write,
+                "x-amz-metadata-directive" => !write && value != "COPY",
+                "x-amz-tagging-directive" => value != "COPY",
+                // Conditions on writes and deletions are not implemented.
+                "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" => !read,
+                "x-amz-copy-source-if-match"
+                | "x-amz-copy-source-if-none-match"
+                | "x-amz-copy-source-if-modified-since"
+                | "x-amz-copy-source-if-unmodified-since" => !write,
+                "x-amz-tagging"
                 | "x-amz-website-redirect-location"
                 | "x-amz-expected-bucket-owner"
                 | "x-amz-write-offset-bytes" => true,
@@ -151,6 +161,7 @@ impl Request {
                 }
                 n => [
                     "x-amz-checksum-",
+                    "x-amz-copy-source-",
                     "x-amz-server-side-encryption",
                     "x-amz-object-lock-",
                     "x-amz-grant-",
@@ -206,7 +217,6 @@ impl Service {
             headers: &request.headers,
         };
         let context = auth::verify(&signed, &self.credentials, (now_ms() / 1000) as i64)?;
-        request.refuse_unsupported()?;
 
         let payload = || -> Result<Payload<R>> {
             let declared = request.header("x-amz-content-sha256").unwrap_or_default();
@@ -257,6 +267,11 @@ impl Service {
             .ok_or_else(|| S3Error::new(400, "InvalidURI", "The path must start with /"))?;
         let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
         let method = request.method.as_str();
+        let object = !key.is_empty();
+        request.refuse_unsupported(
+            object && matches!(method, "GET" | "HEAD"),
+            object && method == "PUT",
+        )?;
         if bucket.is_empty() {
             if !key.is_empty() || method != "GET" {
                 return Err(method_not_allowed());
@@ -321,6 +336,7 @@ impl Service {
                 ))
             }
             "GET" if query.has("versions") => self.list_versions(bucket, query),
+            "GET" if query.has("uploads") => self.list_uploads(bucket, query),
             "GET" => self.list_objects(bucket, query),
             "POST" if query.has("delete") => {
                 query.only(&["delete"])?;
@@ -340,31 +356,59 @@ impl Service {
         query: &Query,
         payload: impl FnOnce() -> Result<Payload<R>>,
     ) -> Result<Response> {
+        let upload = query.get("uploadId")?;
         match request.method.as_str() {
             "PUT" => {
-                query.only(&[])?;
-                let headers = stored_headers(request)?;
-                let mut payload = payload()?;
-                if request
-                    .header("content-length")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .is_none()
-                {
-                    return Err(S3Error::new(
-                        411,
-                        "MissingContentLength",
-                        "Content-Length is required",
+                let part = match upload {
+                    Some(id) => {
+                        query.only(&["uploadId", "partNumber"])?;
+                        Some((id, multipart::part_number(query)?))
+                    }
+                    None => {
+                        query.only(&[])?;
+                        None
+                    }
+                };
+                if request.header("x-amz-copy-source").is_some() {
+                    // A copy has no body of its own.
+                    read_small(payload()?)?;
+                    return self.copy(request, bucket, key, part);
+                }
+                if request.header("x-amz-copy-source-range").is_some() {
+                    return Err(S3Error::invalid_argument(
+                        "A copy range needs a copy source",
                     ));
                 }
-                if request
+                let headers = stored_headers(request)?;
+                let mut payload = payload()?;
+                match request
                     .header("content-length")
                     .and_then(|v| v.parse::<u64>().ok())
-                    .is_some_and(|n| n > MAX_OBJECT + MAX_OBJECT / 16)
                 {
-                    return Err(S3Error::new(400, "EntityTooLarge", "Object too large"));
+                    None => {
+                        return Err(S3Error::new(
+                            411,
+                            "MissingContentLength",
+                            "Content-Length is required",
+                        ));
+                    }
+                    Some(n) if n > MAX_OBJECT + MAX_OBJECT / 16 => {
+                        return Err(S3Error::new(400, "EntityTooLarge", "Object too large"));
+                    }
+                    Some(_) => {}
                 }
-                let (meta, digests) = self.store.put(bucket, key, headers, &mut payload)?;
-                let mut r = Response::new(200).header("etag", meta.etag());
+                let (etag, digests) = match part {
+                    Some((id, number)) => {
+                        let (info, digests) =
+                            self.store.put_part(bucket, key, id, number, &mut payload)?;
+                        (crate::store::etag(&info.md5, 0), digests)
+                    }
+                    None => {
+                        let (meta, digests) = self.store.put(bucket, key, headers, &mut payload)?;
+                        (meta.etag(), digests)
+                    }
+                };
+                let mut r = Response::new(200).header("etag", etag);
                 if request.header("x-amz-checksum-crc32").is_some()
                     || request.header("x-amz-trailer").is_some()
                 {
@@ -372,27 +416,33 @@ impl Service {
                 }
                 Ok(r)
             }
-            "GET" | "HEAD" => {
-                version_is_null(query)?;
-                let (meta, file) = self.store.get(bucket, key)?;
-                let mut r = Response::new(200)
-                    .header("etag", meta.etag())
-                    .header("last-modified", http_date(meta.modified))
-                    .header("content-length", meta.size.to_string());
-                r.headers.extend(meta.headers.iter().cloned());
-                if request.method == "GET" {
-                    r.content = Content::File(file, meta.size);
+            "GET" if upload.is_some() => self.list_parts(bucket, key, query),
+            "GET" | "HEAD" => self.read(request, bucket, key, query),
+            "DELETE" => match upload {
+                Some(id) => {
+                    query.only(&["uploadId"])?;
+                    self.store.abort_upload(bucket, key, id)?;
+                    Ok(Response::new(204))
                 }
-                Ok(r)
+                None => {
+                    version_is_null(query)?;
+                    self.store.delete(bucket, key)?;
+                    Ok(Response::new(204))
+                }
+            },
+            "POST" if query.has("uploads") => {
+                query.only(&["uploads"])?;
+                read_small(payload()?)?;
+                self.create_upload(request, bucket, key)
             }
-            "DELETE" => {
-                version_is_null(query)?;
-                self.store.delete(bucket, key)?;
-                Ok(Response::new(204))
-            }
-            "POST" => Err(S3Error::not_implemented(
-                "Multipart upload is not implemented",
-            )),
+            "POST" => match upload {
+                Some(id) => {
+                    query.only(&["uploadId"])?;
+                    let body = read_small(payload()?)?;
+                    self.complete_upload(request, bucket, key, id, &body)
+                }
+                None => Err(S3Error::not_implemented("This POST is not implemented")),
+            },
             _ => Err(method_not_allowed()),
         }
     }
@@ -459,7 +509,9 @@ impl Service {
                 .unwrap_or("")
                 .to_string(),
         };
-        let list = self.store.list(bucket, page.prefix, &after, page.max)?;
+        let list = self
+            .store
+            .list(bucket, page.prefix, page.delimiter, &after, page.max)?;
         let fetch_owner = !v2 || query.get("fetch-owner")? == Some("true");
         let start_after = query.get("start-after")?;
         let xml = Xml::new().root("ListBucketResult", |x| {
@@ -471,7 +523,8 @@ impl Service {
                 x.text("EncodingType", "url");
             }
             if v2 {
-                x.text("KeyCount", &list.objects.len().to_string());
+                let count = list.objects.len() + list.prefixes.len();
+                x.text("KeyCount", &count.to_string());
                 if let Some(t) = token {
                     x.text("ContinuationToken", t);
                 }
@@ -481,8 +534,9 @@ impl Service {
             } else {
                 x.text("Marker", &page.encode(&after));
             }
+            page.delimiter(x);
             if list.truncated
-                && let Some((last, _)) = list.objects.last()
+                && let Some(last) = &list.last
             {
                 if v2 {
                     x.text("NextContinuationToken", &hex(last.as_bytes()));
@@ -499,6 +553,7 @@ impl Service {
                     }
                 });
             }
+            page.common_prefixes(x, &list.prefixes);
         });
         Ok(Response::xml(200, xml))
     }
@@ -519,7 +574,9 @@ impl Service {
         }
         let page = Page::parse(query)?;
         let after = query.get("key-marker")?.unwrap_or("");
-        let list = self.store.list(bucket, page.prefix, after, page.max)?;
+        let list = self
+            .store
+            .list(bucket, page.prefix, page.delimiter, after, page.max)?;
         let xml = Xml::new().root("ListVersionsResult", |x| {
             x.text("Name", bucket);
             x.text("Prefix", &page.encode(page.prefix));
@@ -529,11 +586,15 @@ impl Service {
             if page.url {
                 x.text("EncodingType", "url");
             }
+            page.delimiter(x);
             if list.truncated
-                && let Some((last, _)) = list.objects.last()
+                && let Some(last) = &list.last
             {
                 x.text("NextKeyMarker", &page.encode(last));
-                x.text("NextVersionIdMarker", "null");
+                // A rolled-up prefix is not a version.
+                if rolled_up(last, page.prefix, page.delimiter) != Some(last.as_str()) {
+                    x.text("NextVersionIdMarker", "null");
+                }
             }
             for (key, entry) in &list.objects {
                 x.element("Version", |x| {
@@ -544,6 +605,7 @@ impl Service {
                     self.owner(x);
                 });
             }
+            page.common_prefixes(x, &list.prefixes);
         });
         Ok(Response::xml(200, xml))
     }
@@ -628,24 +690,15 @@ fn parse_delete(body: &[u8]) -> Result<(Vec<Deletion>, bool)> {
 
 struct Page<'a> {
     prefix: &'a str,
+    /// Empty: keys are not rolled up.
+    delimiter: &'a str,
     max: usize,
     url: bool,
 }
 
 impl<'a> Page<'a> {
     fn parse(query: &'a Query) -> Result<Page<'a>> {
-        if query.get("delimiter")?.is_some_and(|d| !d.is_empty()) {
-            return Err(S3Error::not_implemented(
-                "Listing with a delimiter is not implemented",
-            ));
-        }
-        let max = match query.get("max-keys")? {
-            None => MAX_KEYS,
-            Some(v) => v
-                .parse::<u32>()
-                .map_err(|_| S3Error::invalid_argument("max-keys must be a number"))?
-                as usize,
-        };
+        let max = count(query, "max-keys")?;
         let url = match query.get("encoding-type")? {
             None => false,
             Some("url") => true,
@@ -653,9 +706,22 @@ impl<'a> Page<'a> {
         };
         Ok(Page {
             prefix: query.get("prefix")?.unwrap_or(""),
-            max: max.min(MAX_KEYS),
+            delimiter: query.get("delimiter")?.unwrap_or(""),
+            max,
             url,
         })
+    }
+
+    fn delimiter(&self, x: &mut Xml) {
+        if !self.delimiter.is_empty() {
+            x.text("Delimiter", &self.encode(self.delimiter));
+        }
+    }
+
+    fn common_prefixes(&self, x: &mut Xml, prefixes: &[String]) {
+        for p in prefixes {
+            x.element("CommonPrefixes", |x| x.text("Prefix", &self.encode(p)));
+        }
     }
 
     fn encode(&self, s: &str) -> String {
@@ -667,9 +733,20 @@ impl<'a> Page<'a> {
     }
 }
 
+/// A page size parameter: at most, and by default, `MAX_KEYS`.
+fn count(query: &Query, name: &str) -> Result<usize> {
+    match query.get(name)? {
+        None => Ok(MAX_KEYS),
+        Some(v) => v
+            .parse::<u32>()
+            .map(|n| (n as usize).min(MAX_KEYS))
+            .map_err(|_| S3Error::invalid_argument(format!("{name} must be a number"))),
+    }
+}
+
 fn describe(x: &mut Xml, entry: &Entry) {
     x.text("LastModified", &iso8601(entry.modified));
-    x.text("ETag", &format!("\"{}\"", hex(&entry.md5)));
+    x.text("ETag", &entry.etag());
     x.text("Size", &entry.size.to_string());
     x.text("StorageClass", "STANDARD");
 }
