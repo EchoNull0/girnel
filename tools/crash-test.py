@@ -3,18 +3,21 @@
 
 usage: crash-test.py PATH-TO-GIRNEL [ROUNDS [SEED]]      (needs boto3)
 
-Writers put, delete, copy and join multipart uploads, each on its own keys, and
+Writers put, post as a form, delete, copy and join multipart uploads and tag
+objects, each on its own keys, and
 the server is killed at a random moment. The bucket starts unversioned, is then
 versioned and later suspended. One more writer places and lifts legal holds in
-a bucket with object lock and tries to delete what is held. After the restart every answered change must be
-there, including every version that was given an id; the one change each writer had in flight must have happened
+a bucket with object lock and tries to delete what is held. A last one makes and
+removes buckets and changes their tags, CORS rules and lifecycle rules. After
+the restart every answered change must be there, including every version that was given an id; the one change each writer had in flight must have happened
 completely or not at all; and a scrub must find nothing damaged, neither after
 the kill nor, run with --live, beside the writing server.
 
 This covers the death of the process. It says nothing about power loss, where
 what was flushed is up to the operating system and the disk.
 """
-import hashlib, os, random, shutil, socket, subprocess, sys, tempfile, threading, time
+import hashlib, http.client, os, random, shutil, socket, subprocess, sys, tempfile, threading, time
+import urllib.parse
 
 import boto3
 from botocore.config import Config
@@ -45,13 +48,40 @@ class Server:
         return boto3.session.Session().client(
             "s3", endpoint_url="http://127.0.0.1:%d" % self.port, region_name="us-east-1",
             aws_access_key_id="testkey", aws_secret_access_key="testsecret",
-            config=Config(s3={"addressing_style": "path"}, retries={"total_max_attempts": 1},
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}, retries={"total_max_attempts": 1},
                           connect_timeout=2, read_timeout=20, proxies={}))
 
     def stop(self):
         """Kills the server and returns what it complained about."""
         self.proc.kill()
         return self.proc.communicate()[1]
+
+
+def form_post(s3, key, body, tag):
+    """Uploads as a browser does with a form the SDK signed; returns the headers
+    of the answer."""
+    fields, conditions = {}, []
+    if tag:
+        xml = "<Tagging><TagSet><Tag><Key>t</Key><Value>%s</Value></Tag></TagSet></Tagging>" % tag
+        fields, conditions = {"tagging": xml}, [["eq", "$tagging", xml]]
+    p = s3.generate_presigned_post("crash", key, Fields=fields, Conditions=conditions)
+    out = b""
+    for name, value in p["fields"].items():
+        out += ('--edge\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+                % (name, value)).encode()
+    out += b'--edge\r\nContent-Disposition: form-data; name="file"; filename="f"\r\n\r\n'
+    out += body + b"\r\n--edge--\r\n"
+    url = urllib.parse.urlsplit(p["url"])
+    c = http.client.HTTPConnection(url.hostname, url.port, timeout=20)
+    try:
+        c.request("POST", url.path, body=out,
+                  headers={"Content-Type": "multipart/form-data; boundary=edge"})
+        r = c.getresponse()
+        text = r.read()
+    finally:
+        c.close()
+    assert r.status == 204, (r.status, text)
+    return {k.lower(): v for k, v in r.getheaders()}
 
 
 def digest(data):
@@ -77,7 +107,7 @@ class Writer:
     def step(self, s3):
         r = self.random
         key = r.choice(self.keys)
-        kind = r.choices(["put", "delete", "copy", "multipart", "tag"], [6, 2, 2, 1, 3])[0]
+        kind = r.choices(["put", "form", "delete", "copy", "multipart", "tag"], [4, 2, 2, 2, 1, 3])[0]
         if kind in ("copy", "tag") and not self.content:
             kind = "put"
         tag = None
@@ -89,6 +119,14 @@ class Writer:
                               **({"Tagging": "t=" + tag} if tag else {}))
             assert r.get("ETag") == '"%s"' % hashlib.md5(body).hexdigest(), r
             self.keep(key, r, body)
+        elif kind == "form":
+            body = self.data()
+            tag = r.choice([None, "form%d" % r.randrange(1000)])
+            self.pending = (key, body, tag)
+            h = form_post(s3, key, body, tag)
+            assert h.get("etag") == '"%s"' % hashlib.md5(body).hexdigest(), h
+            if "x-amz-version-id" in h:
+                self.versions[key, h["x-amz-version-id"]] = digest(body)
         elif kind == "delete":
             body = None
             self.pending = (key, body, tag)
@@ -147,7 +185,7 @@ class Writer:
         try:
             while not stop.is_set():
                 self.step(s3)
-        except (BotoCoreError, ClientError, OSError) as e:
+        except (BotoCoreError, ClientError, OSError, http.client.HTTPException) as e:
             # Expected once the server is gone; a fault before that is not.
             if not stop.is_set():
                 self.error = e
@@ -245,6 +283,96 @@ class Holder:
         self.pending = None
 
 
+class Settings:
+    """Makes and removes buckets and changes what is kept about them."""
+
+    NAMES = ["set-a", "set-b", "set-c"]
+    # kind -> (read, member of the answer, put, argument, delete, code if unset)
+    KINDS = {
+        "tags": ("get_bucket_tagging", "TagSet", "put_bucket_tagging", "Tagging",
+                 "delete_bucket_tagging", "NoSuchTagSet"),
+        "cors": ("get_bucket_cors", "CORSRules", "put_bucket_cors", "CORSConfiguration",
+                 "delete_bucket_cors", "NoSuchCORSConfiguration"),
+        "lifecycle": ("get_bucket_lifecycle_configuration", "Rules",
+                      "put_bucket_lifecycle_configuration", "LifecycleConfiguration",
+                      "delete_bucket_lifecycle", "NoSuchLifecycleConfiguration"),
+    }
+
+    def __init__(self, seed):
+        self.random = random.Random(seed * 1000 + 998)
+        self.buckets = {}       # name -> {kind: list}, as last answered
+        self.pending = None     # (name, the same or None for no bucket)
+        self.counts = {}
+        self.error = None
+
+    def value(self, kind):
+        n = self.random.randrange(1000)
+        if kind == "tags":
+            return [{"Key": "k%02d" % i, "Value": "v%d" % n}
+                    for i in range(self.random.randrange(1, 50))]
+        if kind == "cors":
+            return [{"AllowedOrigins": ["https://h%d.example" % n], "AllowedMethods": ["GET", "PUT"],
+                     "ID": "r%d" % i} for i in range(self.random.randrange(1, 20))]
+        return [{"ID": "r%d" % n, "Status": "Disabled", "Filter": {"Prefix": "p%d/" % n},
+                 "Expiration": {"Days": 1 + n}}]
+
+    def step(self, s3):
+        r = self.random
+        name = r.choice(self.NAMES)
+        old = self.buckets.get(name)
+        if old is None:
+            what, new = "made", {}
+            self.pending = (name, new)
+            s3.create_bucket(Bucket=name)
+        elif r.random() < 0.1:
+            what, new = "removed", None
+            self.pending = (name, new)
+            s3.delete_bucket(Bucket=name)
+        else:
+            kind = r.choice(sorted(self.KINDS))
+            _, member, put, argument, delete, _ = self.KINDS[kind]
+            new = dict(old)
+            if kind in old and r.random() < 0.3:
+                what = kind + " removed"
+                del new[kind]
+                self.pending = (name, new)
+                getattr(s3, delete)(Bucket=name)
+            else:
+                what = kind + " set"
+                new[kind] = self.value(kind)
+                self.pending = (name, new)
+                getattr(s3, put)(Bucket=name, **{argument: {member: new[kind]}})
+        self.keep(name, new)
+        self.pending = None
+        self.counts[what] = self.counts.get(what, 0) + 1
+
+    def keep(self, name, state):
+        if state is None:
+            self.buckets.pop(name, None)
+        else:
+            self.buckets[name] = state
+
+    run = Writer.run
+
+    def check(self, s3):
+        stored = {b["Name"] for b in s3.list_buckets()["Buckets"]}
+        for name in self.NAMES:
+            found = None
+            if name in stored:
+                found = {}
+                for kind, (read, member, _, _, _, unset) in self.KINDS.items():
+                    try:
+                        found[kind] = getattr(s3, read)(Bucket=name)[member]
+                    except ClientError as e:
+                        assert e.response["Error"]["Code"] == unset, e
+            want = [self.buckets.get(name)]
+            if self.pending and self.pending[0] == name:
+                want.append(self.pending[1])
+            assert found in want, "bucket %s holds %r, not one of %r" % (name, found, want)
+            self.keep(name, found)
+        self.pending = None
+
+
 class LiveScrub:
     """Scrubs again and again while the writers work and the server is killed."""
 
@@ -274,6 +402,7 @@ def main():
         server.client().create_bucket(Bucket="crash")
         server.client().create_bucket(Bucket="vault", ObjectLockEnabledForBucket=True)
         holder = Holder(seed)
+        settings = Settings(seed)
         live = LiveScrub()
         for round_number in range(rounds):
             state = {rounds // 4: "Enabled", rounds * 3 // 4: "Suspended"}.get(round_number)
@@ -283,6 +412,7 @@ def main():
             stop = threading.Event()
             threads = [threading.Thread(target=w.run, args=(server.client(), stop)) for w in writers]
             threads.append(threading.Thread(target=holder.run, args=(server.client(), stop)))
+            threads.append(threading.Thread(target=settings.run, args=(server.client(), stop)))
             threads.append(threading.Thread(target=live.run, args=(binary, data, stop)))
             for t in threads:
                 t.start()
@@ -292,7 +422,7 @@ def main():
             for t in threads:
                 t.join()
             assert live.error is None, "a live scrub found fault: " + live.error
-            for w in writers + [holder]:
+            for w in writers + [holder, settings]:
                 assert w.error is None, "request failed while the server ran: %r" % w.error
             assert "damaged" not in log and "skipping" not in log and "I/O error" not in log, log
 
@@ -315,6 +445,7 @@ def main():
                 if happened is not None:
                     outcomes[happened] += 1
             holder.check(s3)
+            settings.check(s3)
             for u in s3.list_multipart_uploads(Bucket="crash").get("Uploads", []):
                 s3.abort_multipart_upload(Bucket="crash", Key=u["Key"], UploadId=u["UploadId"])
                 leftover += 1
@@ -328,6 +459,7 @@ def main():
         print("versions with ids kept: %d" % sum(len(w.versions) for w in writers))
         print("holds changed: %(locked)d, deletions of held versions refused: %(refused)d"
               % holder.counts)
+        print("bucket changes:", ", ".join("%s %d" % i for i in sorted(settings.counts.items())))
         print("live scrubs beside the writers: %d" % live.runs)
         print("crash test: ok, %d rounds" % rounds)
     finally:

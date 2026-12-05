@@ -125,8 +125,8 @@ Known limits:
 - When the disk is full, writes are refused and what was there stays readable and
   deletable. This is tested on a small ext4 file system on Linux; on macOS only with
   writes made to fail by a limit on file size.
-- Killing the server in the middle of writes is tested; resistance to power loss
-  is not.
+- Killing the server in the middle of writes, form uploads and changes of what is
+  kept about buckets is tested; resistance to power loss is not.
 
 ## Speed
 
