@@ -1,7 +1,7 @@
 //! Reading objects, whole or in ranges, and copying them.
 
 use super::*;
-use crate::store::{Meta, etag_listed};
+use crate::store::{Meta, Tags, etag_listed};
 use crate::util::parse_http_date;
 
 /// The largest answer read into memory before it is sent.
@@ -221,6 +221,11 @@ impl Service {
                 format!("bytes {start}-{}/{}", start + length - 1, meta.size),
             );
         }
+        match Tags::of(&meta).map(|t| t.len()) {
+            Some(0) => {}
+            Some(n) => r = r.header("x-amz-tagging-count", n.to_string()),
+            None => return Err(S3Error::internal("unreadable tags")),
+        }
         if let Some(n) = parts_count {
             r = r.header("x-amz-mp-parts-count", n.to_string());
         }
@@ -284,6 +289,9 @@ impl Service {
                 _ => Err(precondition_failed()),
             }
         };
+        if part.is_some() && request.header("x-amz-tagging-directive").is_some() {
+            return Err(S3Error::invalid_argument("A part cannot be tagged"));
+        }
         let (root, etag, modified, checksum, version, source_version) = match part {
             Some((id, number)) => {
                 // A part has no lock of its own.
@@ -316,10 +324,11 @@ impl Service {
                 if range.is_some() {
                     return Err(S3Error::invalid_argument("A copy range is only for parts"));
                 }
+                let tags = super::tags::of_copy(request)?;
                 let headers = match directive {
                     None | Some("COPY") => {
                         // Naming a version makes it a restore.
-                        if from == (bucket, key, None) {
+                        if from == (bucket, key, None) && tags.is_none() {
                             return Err(S3Error::invalid_request(
                                 "Copying an object onto itself needs the REPLACE directive",
                             ));
@@ -337,6 +346,7 @@ impl Service {
                         from,
                         (bucket, key),
                         headers,
+                        tags,
                         request.checksum_algorithm()?,
                         super::lock::asked(request)?,
                         &request.precondition(),

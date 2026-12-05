@@ -11,6 +11,7 @@
 //! DIR/buckets/NAME/object-lock  present if the bucket has object lock
 //! DIR/buckets/NAME/locks/       changed retentions and holds (see `lock`)
 //! DIR/buckets/NAME/lifecycle    lifecycle rules, if any (see `lifecycle`)
+//! DIR/buckets/NAME/tags/        changed tags (see `tags`)
 //! ```
 //!
 //! An object file is the data followed by its metadata and a fixed footer, so
@@ -22,6 +23,7 @@ mod condition;
 mod lifecycle;
 mod lock;
 mod multipart;
+mod tags;
 mod verify;
 mod version;
 
@@ -30,6 +32,7 @@ pub use lifecycle::{Clock, DAY, Expiration, Form, Noncurrent, Rule, Scope, Swept
 pub use lock::{LockConfig, ObjectLock, Period, Retention, RetentionMode};
 
 pub use multipart::{Chosen, Completion, MAX_PARTS, PartInfo, Upload, UploadChecksum};
+pub use tags::{Tags, invalid_tag};
 pub use verify::{Data, Report, scrub};
 use version::Versions;
 pub use version::{Deleted, Listed, Page, Version, Versioning};
@@ -163,6 +166,21 @@ pub fn etag(md5: &[u8; 16], parts: usize) -> String {
         0 => format!("\"{}\"", hex(md5)),
         n => format!("\"{}-{n}\"", hex(md5)),
     }
+}
+
+/// The text written as `hex` in a record.
+fn unescape(s: &str) -> Option<String> {
+    String::from_utf8(unescape_bytes(s)?).ok()
+}
+
+fn unescape_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// Reads and checks the metadata at the end of an object file.
@@ -433,11 +451,13 @@ impl Store {
 
     /// Stores the payload under `key`. Nothing becomes visible unless the whole
     /// payload arrives and passes its checks.
+    #[allow(clippy::too_many_arguments)]
     pub fn put<R: BufRead>(
         &self,
         bucket: &str,
         key: &str,
         headers: Vec<(String, String)>,
+        tags: Tags,
         lock: ObjectLock,
         precondition: &Precondition,
         payload: &mut Payload<R>,
@@ -458,13 +478,14 @@ impl Store {
             parts: Vec::new(),
         };
         meta.set_checksum(digests.checksum.clone());
+        tags.note(&mut meta.headers)?;
         self.new_lock(bucket, lock)?.note(&mut meta.headers);
         staged.seal(&meta)?;
         let version = self.commit(bucket, &staged, &meta, precondition)?;
         Ok((meta, digests, version))
     }
 
-    /// Copies an object, or replaces its headers when `headers` is given. The
+    /// Copies an object, replacing its headers or tags when they are given. The
     /// copy keeps the kind of checksum of the source unless another is asked for.
     #[allow(clippy::too_many_arguments)]
     pub fn copy(
@@ -472,6 +493,7 @@ impl Store {
         from: (&str, &str, Option<&str>),
         to: (&str, &str),
         headers: Option<Vec<(String, String)>>,
+        tags: Option<Tags>,
         algorithm: Option<Algorithm>,
         lock: ObjectLock,
         precondition: &Precondition,
@@ -498,6 +520,10 @@ impl Store {
         if digests.sha256 != source.sha256 {
             return Err(S3Error::internal("the copy source is damaged"));
         }
+        let tags = match tags {
+            Some(tags) => tags,
+            None => Tags::of(&source).ok_or_else(|| S3Error::internal("unreadable tags"))?,
+        };
         let mut meta = Meta {
             key: to.1.to_string(),
             size: digests.length,
@@ -508,6 +534,7 @@ impl Store {
             parts: Vec::new(),
         };
         meta.set_checksum(digests.checksum);
+        tags.note(&mut meta.headers)?;
         // The copy is locked as asked, never as its source was.
         self.new_lock(to.0, lock)?.note(&mut meta.headers);
         staged.seal(&meta)?;
@@ -584,6 +611,12 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
                 if let Some(changed) = lock::read_change(dir, name)? {
                     version.lock = changed;
                 }
+                if let Some((stamp, changed)) = tags::read_change(dir, name)?
+                    && stamp == version.stamp
+                {
+                    version.tags = changed;
+                    version.recorded = true;
+                }
                 objects.entry(meta.key).or_default().insert(version);
             }
             None => eprintln!("girnel: misplaced object file {}", path.display()),
@@ -593,9 +626,13 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         // Left by a stop between making a `null` version and removing the one
         // it replaced.
         for old in versions.replaced() {
-            fs::remove_file(directory.join(old.file_name(key)))?;
+            let name = old.file_name(key);
+            fs::remove_file(directory.join(&name))?;
             versions.remove(old.order);
             sync_dir(&directory)?;
+            if old.recorded {
+                tags::forget(dir, &name);
+            }
         }
         if versioning == Versioning::Never && versions.latest().is_some_and(|v| v.order != (0, 0)) {
             eprintln!(
@@ -702,6 +739,7 @@ mod tests {
             "bkt",
             key,
             vec![("content-type".into(), "a/b".into())],
+            Tags::default(),
             ObjectLock::default(),
             &Precondition::default(),
             &mut p,
@@ -753,8 +791,16 @@ mod tests {
         let always = Precondition::default();
         let free = ObjectLock::default();
         assert!(
-            s.put("bkt", "k", Vec::new(), free, &always, &mut p)
-                .is_err()
+            s.put(
+                "bkt",
+                "k",
+                Vec::new(),
+                Tags::default(),
+                free,
+                &always,
+                &mut p
+            )
+            .is_err()
         );
         assert_eq!(current(&s, "k").0.size, 3);
         assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
@@ -780,9 +826,17 @@ mod tests {
                                 Payload::new(&data[..], Mode::Plain(None), Expect::default());
                             start.wait();
                             let free = ObjectLock::default();
-                            s.put("bkt", "k", Vec::new(), free, precondition, &mut p)
-                                .map_err(|e| e.code)
-                                .map(|r| r.0.md5)
+                            s.put(
+                                "bkt",
+                                "k",
+                                Vec::new(),
+                                Tags::default(),
+                                free,
+                                precondition,
+                                &mut p,
+                            )
+                            .map_err(|e| e.code)
+                            .map(|r| r.0.md5)
                         })
                     })
                     .collect();

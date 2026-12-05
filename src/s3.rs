@@ -6,6 +6,7 @@
 mod lifecycle;
 mod lock;
 mod multipart;
+mod tags;
 mod transfer;
 mod versions;
 
@@ -145,10 +146,11 @@ impl Request {
 
     /// Refuses headers that ask for something this operation would not do.
     fn refuse_unsupported(&self, object: bool, query: &Query) -> Result<()> {
-        // Changing a retention or hold writes no object and takes no condition.
-        let of_lock = query.has("retention") || query.has("legal-hold");
+        // Changing a retention, hold or tags writes no object and takes no
+        // condition.
+        let of_version = query.has("retention") || query.has("legal-hold") || query.has("tagging");
         let bucket_creation = !object && self.method == "PUT" && query.0.is_empty();
-        let object = object && !of_lock;
+        let object = object && !of_version;
         let method = self.method.as_str();
         let upload = query.has("uploadId");
         let read = object && matches!(method, "GET" | "HEAD") && !upload;
@@ -156,15 +158,16 @@ impl Request {
         // Conditions on changes: of a whole object only.
         let creates = object && ((method == "PUT" && !upload) || (method == "POST" && upload));
         let deletes = object && method == "DELETE" && !upload;
-        // A new object, whose lock the request may name.
-        let locks =
+        // A new object, whose lock and tags the request may name.
+        let new =
             object && ((method == "PUT" && !upload) || (method == "POST" && query.has("uploads")));
         for (name, value) in &self.headers {
             let unsupported = match name.as_str() {
                 "range" => !read,
                 "x-amz-copy-source" | "x-amz-copy-source-range" => !write,
                 "x-amz-metadata-directive" => !write && value != "COPY",
-                "x-amz-tagging-directive" => value != "COPY",
+                "x-amz-tagging-directive" => !write && value != "COPY",
+                "x-amz-tagging" => !new,
                 "if-match" => !(read || creates || deletes),
                 "if-none-match" => !(read || creates),
                 "if-modified-since" | "if-unmodified-since" => !read,
@@ -172,8 +175,7 @@ impl Request {
                 | "x-amz-copy-source-if-none-match"
                 | "x-amz-copy-source-if-modified-since"
                 | "x-amz-copy-source-if-unmodified-since" => !write,
-                "x-amz-tagging"
-                | "x-amz-website-redirect-location"
+                "x-amz-website-redirect-location"
                 | "x-amz-expected-bucket-owner"
                 | "x-amz-write-offset-bytes" => true,
                 "x-amz-acl" => value != "private",
@@ -181,7 +183,7 @@ impl Request {
                 "x-amz-bucket-object-lock-enabled" => {
                     !(value.eq_ignore_ascii_case("false") || bucket_creation)
                 }
-                n if lock::HEADERS.contains(&n) => !locks,
+                n if lock::HEADERS.contains(&n) => !new,
                 "x-amz-trailer" => Algorithm::from_header(value).is_none(),
                 "x-amz-checksum-mode" | "x-amz-checksum-algorithm" | "x-amz-checksum-type" => false,
                 n if Algorithm::from_header(n).is_some() => false,
@@ -460,6 +462,9 @@ impl Service {
         if query.has("retention") || query.has("legal-hold") {
             return self.object_lock(request, bucket, key, query, payload);
         }
+        if query.has("tagging") {
+            return self.object_tagging(request, bucket, key, query, payload);
+        }
         let upload = query.get("uploadId")?;
         match request.method.as_str() {
             "PUT" => {
@@ -473,6 +478,9 @@ impl Service {
                         None
                     }
                 };
+                if part.is_some() && request.header("x-amz-tagging").is_some() {
+                    return Err(S3Error::invalid_argument("A part cannot be tagged"));
+                }
                 if request.header("x-amz-copy-source").is_some() {
                     // A copy has no body of its own.
                     read_small(payload()?)?;
@@ -520,6 +528,7 @@ impl Service {
                             bucket,
                             key,
                             headers,
+                            tags::asked(request)?,
                             lock::asked(request)?,
                             &request.precondition(),
                             &mut payload,

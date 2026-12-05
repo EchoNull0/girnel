@@ -211,11 +211,14 @@ fn no_lock_on_bucket() -> S3Error {
 }
 
 /// A small file: a line of content and the digest of that line.
-fn record(content: &str) -> String {
+pub(super) fn record(content: &str) -> String {
     format!("{content}\n{}\n", hex(&sha256(content.as_bytes())))
 }
 
-fn read_record<T>(path: &Path, decode: impl Fn(&str) -> Option<T>) -> io::Result<Option<T>> {
+pub(super) fn read_record<T>(
+    path: &Path,
+    decode: impl Fn(&str) -> Option<T>,
+) -> io::Result<Option<T>> {
     let text = match fs::read_to_string(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
@@ -227,7 +230,7 @@ fn read_record<T>(path: &Path, decode: impl Fn(&str) -> Option<T>) -> io::Result
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("damaged object lock record {}", path.display()),
+                format!("damaged record {}", path.display()),
             )
         })
 }
@@ -411,6 +414,7 @@ mod tests {
             "bkt",
             key,
             Vec::new(),
+            Tags::default(),
             lock,
             &Precondition::default(),
             &mut p,

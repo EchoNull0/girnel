@@ -40,19 +40,22 @@ TLS proxy in front.
   upload or afterwards. A governance retention is lifted by any request that
   sends `x-amz-bypass-governance-retention`, as the one account may do
   everything; a compliance retention and a legal hold are not.
+- Tagging of objects and versions: set on upload, copy or afterwards, up to ten
+  tags, read and removed. Object lock does not protect tags.
 - Lifecycle rules: expiry of objects after days or from a date, expiry of
   noncurrent versions (keeping some newer ones if asked), removal of delete
   markers that hide nothing, and aborting unfinished multipart uploads, chosen
-  by key prefix and object size. `x-amz-expiration` is sent on puts and reads
-  of current objects. See below.
+  by key prefix, object size and tags. `x-amz-expiration` is sent on puts and
+  reads of current objects. See below.
 - Reading a whole object checks it against its SHA-256. Damaged data is never
   delivered as a complete answer: objects up to 1 MiB give an error, larger ones
   are cut off before the end.
 - `girnel scrub ./data` reads and checks every stored byte, changing nothing.
 
-Not yet: MFA delete, ACLs, policies, tagging (and so lifecycle rules by tag),
-storage classes (and so lifecycle transitions), encryption, CORS, browser form uploads, Signature Version 2, conditions on size
-or modification time of a deletion. A request that asks for one of these gets
+Not yet: MFA delete, ACLs, policies, tagging of buckets, storage classes (and so
+lifecycle transitions), encryption, CORS, browser form uploads, Signature
+Version 2, conditions on size or modification time of a deletion. A request that
+asks for one of these gets
 `501 NotImplemented` rather than being half obeyed.
 
 ## Lifecycle rules
@@ -69,6 +72,8 @@ Rules delete data without being asked again, so:
   it gets a delete marker and stays as a noncurrent version; in a suspended one
   the marker takes the place of the `null` version.
 - Object lock holds: a locked version is not removed.
+- Rules by tag judge the tags as they are when the rules are applied: whoever
+  can change the tags of an object can have it expired.
 
 `--test-lifecycle-day SECONDS` shortens a day of the rules, to test them. It
 deletes data early; do not use it on data you want.
@@ -119,8 +124,8 @@ test found this.
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
 of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
 the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
-`test_s3.py`, 332 pass today; the names are in `tools/s3tests-passing.txt`, and
-losing one of them is an error. (Two more, of the `x-amz-expiration` header, pass
+`test_s3.py`, 344 pass today; the names are in `tools/s3tests-passing.txt`, and
+losing one of them is an error. (Three more, of the `x-amz-expiration` header, pass
 on a server with days of normal length.) Most of the rest exercise features listed above
 as missing.
 

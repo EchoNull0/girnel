@@ -4,7 +4,7 @@
 //! understood: a condition that was dropped would widen what a rule removes.
 
 use super::*;
-use crate::store::{DAY, Expiration, Form, Noncurrent, Rule, Scope};
+use crate::store::{DAY, Expiration, Form, Noncurrent, Rule, Scope, Tags};
 use crate::util::parse_iso8601;
 use roxmltree::Node;
 
@@ -64,19 +64,28 @@ fn date(node: Node) -> Result<u64> {
         .ok_or_else(|| S3Error::invalid_argument("A date must be a midnight in UTC, in ISO 8601"))
 }
 
-/// `Prefix` and the two sizes, as found in a `Filter` or its `And`.
-fn condition(scope: &mut Scope, name: &str, node: Node) -> Result<()> {
+/// `Prefix`, the two sizes and `Tag`, as found in a `Filter` or its `And`.
+fn condition(
+    scope: &mut Scope,
+    tags: &mut Vec<(String, String)>,
+    name: &str,
+    node: Node,
+) -> Result<()> {
     match name {
         "Prefix" => once(&mut scope.prefix, text(node)?),
         "ObjectSizeGreaterThan" => once(&mut scope.larger, number(node)?),
         "ObjectSizeLessThan" => once(&mut scope.smaller, number(node)?),
-        "Tag" => Err(S3Error::not_implemented("Object tags are not implemented")),
+        "Tag" => {
+            tags.push(super::tags::tag(node)?);
+            Ok(())
+        }
         _ => Err(S3Error::malformed_xml()),
     }
 }
 
 fn filter(node: Node) -> Result<Scope> {
     let mut scope = Scope::default();
+    let mut tags = Vec::new();
     let mut inside = elements(node);
     let first = inside.next();
     // More than one condition needs an `And`.
@@ -88,11 +97,12 @@ fn filter(node: Node) -> Result<Scope> {
         Some(("And", and)) => {
             scope.form = Form::And;
             for (name, node) in elements(and) {
-                condition(&mut scope, name, node)?;
+                condition(&mut scope, &mut tags, name, node)?;
             }
         }
-        Some((name, node)) => condition(&mut scope, name, node)?,
+        Some((name, node)) => condition(&mut scope, &mut tags, name, node)?,
     }
+    scope.tags = Tags::new(tags)?;
     Ok(scope)
 }
 
@@ -198,6 +208,12 @@ fn rule(node: Node) -> Result<Rule> {
             "Uploads and delete markers cannot be chosen by size",
         ));
     }
+    let tagged = !rule.scope.tags.is_empty();
+    if tagged && (rule.abort.is_some() || matches!(rule.expiration, Some(Expiration::Marker(_)))) {
+        return Err(S3Error::invalid_request(
+            "Uploads and delete markers cannot be chosen by tags",
+        ));
+    }
     Ok(rule)
 }
 
@@ -252,6 +268,7 @@ fn write(x: &mut Xml, rule: &Rule) {
         if let Some(n) = scope.smaller {
             x.text("ObjectSizeLessThan", &n.to_string());
         }
+        super::tags::write_tags(x, scope.tags.pairs());
     };
     match scope.form {
         Form::Prefix => conditions(x),
@@ -343,7 +360,12 @@ mod tests {
              <NoncurrentDays>2</NoncurrentDays><NewerNoncurrentVersions>3</NewerNoncurrentVersions>\
              </NoncurrentVersionExpiration></Rule>\
              <Rule><ID>rule-1</ID><Filter/><Status>Enabled</Status><AbortIncompleteMultipartUpload>\
-             <DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>",
+             <DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>\
+             <Rule><Filter><And><Prefix>p</Prefix><Tag><Key>a</Key><Value>1</Value></Tag>\
+             <Tag><Key>b</Key><Value/></Tag></And></Filter><Status>Enabled</Status>\
+             <Expiration><Days>1</Days></Expiration></Rule>\
+             <Rule><Filter><Tag><Key>a</Key><Value>1</Value></Tag></Filter><Status>Enabled</Status>\
+             <Expiration><Days>1</Days></Expiration></Rule>",
         )
         .unwrap();
         assert_eq!(rules[0].scope.prefix.as_deref(), Some(" x "));
@@ -374,9 +396,15 @@ mod tests {
                 "<Filter><And><Prefix>a</Prefix><Prefix>b</Prefix></And></Filter>",
                 "MalformedXML",
             ),
+            ("<Filter><Tag><Key>a</Key></Tag></Filter>", "MalformedXML"),
             (
-                "<Filter><Tag><Key>a</Key><Value>b</Value></Tag></Filter>",
-                "NotImplemented",
+                "<Filter><Tag><Key>a</Key><Value/></Tag><Tag><Key>b</Key><Value/></Tag></Filter>",
+                "MalformedXML",
+            ),
+            (
+                "<Filter><And><Tag><Key>a</Key><Value/></Tag><Tag><Key>a</Key><Value/></Tag>\
+                 </And></Filter>",
+                "InvalidTag",
             ),
         ] {
             assert_eq!(one(&format!("{scope}{expire}")), Err(code), "{scope}");
@@ -400,6 +428,18 @@ mod tests {
             ("<Transition><Days>1</Days></Transition>", "NotImplemented"),
         ] {
             assert_eq!(one(&format!("<Filter/>{action}")), Err(code), "{action}");
+        }
+        let tagged = "<Filter><Tag><Key>a</Key><Value>b</Value></Tag></Filter>";
+        for action in [
+            "<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>",
+            "<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation>\
+             </AbortIncompleteMultipartUpload>",
+        ] {
+            assert_eq!(
+                one(&format!("{tagged}{action}")),
+                Err("InvalidRequest"),
+                "{action}"
+            );
         }
     }
 }

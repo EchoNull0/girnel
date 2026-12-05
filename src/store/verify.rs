@@ -137,6 +137,15 @@ impl Report {
                 }
             }
         }
+        let changed = dir.join(tags::TAGS);
+        if changed.try_exists()? {
+            for path in entries(&changed)? {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if let Err(e) = tags::read_change(dir, name) {
+                    self.bad(&path, e);
+                }
+            }
+        }
         let uploads = dir.join("uploads");
         if !uploads.try_exists()? {
             return Ok(());
@@ -207,6 +216,7 @@ mod tests {
             "bkt",
             key,
             Vec::new(),
+            Tags::default(),
             free,
             &Precondition::default(),
             &mut p,
@@ -243,7 +253,14 @@ mod tests {
         put(&s, "k", b"0123456789");
         put(&s, "empty", b"");
         let id = s
-            .create_upload("bkt", "up", Vec::new(), None, ObjectLock::default())
+            .create_upload(
+                "bkt",
+                "up",
+                Vec::new(),
+                Tags::default(),
+                None,
+                ObjectLock::default(),
+            )
             .unwrap();
         let mut p = Payload::new(&b"part"[..], Mode::Plain(None), Expect::default());
         s.put_part("bkt", "up", &id, 1, &mut p).unwrap();
@@ -272,6 +289,7 @@ mod tests {
             s.copy(
                 ("bkt", "k", None),
                 ("bkt", "c"),
+                None,
                 None,
                 None,
                 ObjectLock::default(),

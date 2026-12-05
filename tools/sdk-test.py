@@ -421,6 +421,73 @@ def unlock(s3, was):
     s3.delete_bucket(**b)
 
 
+def tagging(s3, server):
+    """Tags on objects and versions; returns a check to make after a restart."""
+    b = {"Bucket": "tagged"}
+    s3.create_bucket(**b)
+
+    def read(**k):
+        return {t["Key"]: t["Value"] for t in s3.get_object_tagging(**b, **k)["TagSet"]}
+
+    def put(tags, **k):
+        s3.put_object_tagging(Tagging={"TagSet": [{"Key": n, "Value": v} for n, v in tags.items()]},
+                              **b, **k)
+
+    odd = {"a b": "c+d&e=f", "한글": "<&>\"'", "empty": ""}
+    s3.put_object(Key="k", Body=b"x", Tagging=urllib.parse.urlencode(odd), **b)
+    assert read(Key="k") == odd
+    assert s3.head_object(Key="k", **b)["ResponseMetadata"]["HTTPHeaders"]["x-amz-tagging-count"] == "3"
+    assert s3.get_object(Key="k", **b)["TagCount"] == 3
+    put({"new": "1"}, Key="k")
+    assert read(Key="k") == {"new": "1"}
+
+    # A copy keeps the tags of its source unless told to replace them.
+    source = {"Bucket": "tagged", "Key": "k"}
+    s3.copy_object(Key="same", CopySource=source, **b)
+    assert read(Key="same") == {"new": "1"}
+    s3.copy_object(Key="own", CopySource=source, TaggingDirective="REPLACE", Tagging="o=2", **b)
+    assert read(Key="own") == {"o": "2"}
+    s3.copy_object(Key="k", CopySource=source, TaggingDirective="REPLACE", Tagging="self=3", **b)
+    assert read(Key="k") == {"self": "3"}
+    expect("InvalidArgument", s3.copy_object, Key="no", CopySource=source, Tagging="o=2", **b)
+
+    up = s3.create_multipart_upload(Key="parts", Tagging="m=4", **b)["UploadId"]
+    etag = s3.upload_part(Key="parts", UploadId=up, PartNumber=1, Body=b"p", **b)["ETag"]
+    s3.complete_multipart_upload(Key="parts", UploadId=up, MultipartUpload={
+        "Parts": [{"PartNumber": 1, "ETag": etag}]}, **b)
+    assert read(Key="parts") == {"m": "4"}
+
+    s3.delete_object_tagging(Key="same", **b)
+    assert read(Key="same") == {}
+    assert "TagCount" not in s3.get_object(Key="same", **b)
+    expect("InvalidTag", put, tags={str(i): "" for i in range(11)}, Key="k")
+    expect("InvalidTag", s3.put_object, Key="no", Body=b"x", Tagging="a=1&a=2", **b)
+    expect("NoSuchKey", s3.get_object_tagging, Key="no", **b)
+
+    s3.put_bucket_versioning(VersioningConfiguration={"Status": "Enabled"}, **b)
+    first = s3.put_object(Key="v", Body=b"1", Tagging="n=1", **b)["VersionId"]
+    second = s3.put_object(Key="v", Body=b"2", **b)["VersionId"]
+    put({"n": "changed"}, Key="v", VersionId=first)
+    assert read(Key="v") == {} and read(Key="v", VersionId=first) == {"n": "changed"}
+    assert s3.get_object_tagging(Key="v", **b)["VersionId"] == second
+    marker = s3.delete_object(Key="v", **b)["VersionId"]
+    expect("MethodNotAllowed", s3.get_object_tagging, Key="v", VersionId=marker, **b)
+
+    def after(s3):
+        was = {"k": {"self": "3"}, "same": {}, "own": {"o": "2"}, "parts": {"m": "4"}}
+        for key, tags in was.items():
+            got = s3.get_object_tagging(Key=key, **b)["TagSet"]
+            assert {t["Key"]: t["Value"] for t in got} == tags, (key, got)
+        got = s3.get_object_tagging(Key="v", VersionId=first, **b)["TagSet"]
+        assert got == [{"Key": "n", "Value": "changed"}]
+        for page in s3.get_paginator("list_object_versions").paginate(**b):
+            for v in page.get("Versions", []) + page.get("DeleteMarkers", []):
+                s3.delete_object(Key=v["Key"], VersionId=v["VersionId"], **b)
+        s3.delete_bucket(**b)
+
+    return after
+
+
 def scrub(binary, data):
     r = subprocess.run([binary, "scrub", data], capture_output=True, text=True)
     return r.returncode, r.stdout
@@ -472,8 +539,8 @@ def lifecycle(binary):
         assert s3.get_bucket_lifecycle_configuration(**b)["Rules"] == rules
         expect("NotImplemented", s3.put_bucket_lifecycle_configuration,
                LifecycleConfiguration={"Rules": [
-                   {"ID": "t", "Status": "Enabled", "Filter": {"Tag": {"Key": "a", "Value": "b"}},
-                    "Expiration": {"Days": 1}}]}, **b)
+                   {"ID": "t", "Status": "Enabled", "Filter": {},
+                    "Transitions": [{"Days": 1, "StorageClass": "GLACIER"}]}]}, **b)
         assert 'rule-id="logs"' in s3.put_object(Key="logs/a", Body=b"x", **b)["Expiration"]
         assert "Expiration" not in s3.put_object(Key="kept", Body=b"x", **b)
         s3.create_multipart_upload(Key="left", **b)
@@ -490,6 +557,22 @@ def lifecycle(binary):
         wait_for(settled)
         s3.delete_bucket_lifecycle(**b)
         expect("NoSuchLifecycleConfiguration", s3.get_bucket_lifecycle_configuration, **b)
+
+        # By tags, as they are when the rules are applied.
+        tagged = [{"ID": "tagged", "Status": "Enabled",
+                   "Filter": {"Tag": {"Key": "class", "Value": "scratch"}},
+                   "Expiration": {"Days": 1}}]
+        s3.put_object(Key="born", Body=b"x", Tagging="class=scratch", **b)
+        s3.put_object(Key="marked", Body=b"x", **b)
+        s3.put_object_tagging(Key="marked", Tagging={"TagSet": [
+            {"Key": "class", "Value": "scratch"}]}, **b)
+        s3.put_object(Key="other", Body=b"x", Tagging="class=keep", **b)
+        s3.put_bucket_lifecycle_configuration(LifecycleConfiguration={"Rules": tagged}, **b)
+        assert s3.get_bucket_lifecycle_configuration(**b)["Rules"] == tagged
+        wait_for(lambda: [o["Key"] for o in s3.list_objects_v2(**b)["Contents"]]
+                 == ["kept", "other"])
+        s3.delete_object(Key="other", **b)
+        s3.delete_bucket_lifecycle(**b)
 
         # With versions: expiry hides, old versions go, and last the marker.
         s3.put_bucket_versioning(VersioningConfiguration={"Status": "Enabled"}, **b)
@@ -587,6 +670,7 @@ def main():
         presigned(server)
         versioning(s3)
         locked = object_lock(s3)
+        tagged = tagging(s3, server)
 
         c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
         c.request("PUT", "/demo/anon", body=b"x")
@@ -606,6 +690,7 @@ def main():
         server = Server(binary, data)
         s3 = server.client()
         unlock(s3, locked)
+        tagged(s3)
         assert s3.get_object(Bucket="demo", Key="big")["Body"].read() == big
         everything = [o["Key"] for o in s3.list_objects(Bucket="demo")["Contents"]]
         assert sorted(everything) == sorted(keys + ["big", "empty"])

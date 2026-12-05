@@ -62,7 +62,8 @@ class Writer:
         self.random = random.Random(seed * 1000 + number)
         self.keys = ["w%d/%d" % (number, i) for i in range(KEYS)]
         self.content = {}       # key -> bytes, as last answered
-        self.pending = None     # (key, bytes or None) sent but not answered
+        self.tags = {}          # key -> value of the tag "t", or None
+        self.pending = None     # (key, bytes or None, tag) sent but not answered
         self.versions = {}      # (key, version id) -> digest of an answered version
         self.answered = {}      # operation -> count
         self.error = None
@@ -75,27 +76,38 @@ class Writer:
     def step(self, s3):
         r = self.random
         key = r.choice(self.keys)
-        kind = r.choices(["put", "delete", "copy", "multipart"], [6, 2, 2, 1])[0]
-        if kind == "copy" and not self.content:
+        kind = r.choices(["put", "delete", "copy", "multipart", "tag"], [6, 2, 2, 1, 3])[0]
+        if kind in ("copy", "tag") and not self.content:
             kind = "put"
+        tag = None
         if kind == "put":
             body = self.data()
-            self.pending = (key, body)
-            r = s3.put_object(Bucket="crash", Key=key, Body=body)
+            tag = r.choice([None, "born%d" % r.randrange(1000)])
+            self.pending = (key, body, tag)
+            r = s3.put_object(Bucket="crash", Key=key, Body=body,
+                              **({"Tagging": "t=" + tag} if tag else {}))
             assert r.get("ETag") == '"%s"' % hashlib.md5(body).hexdigest(), r
             self.keep(key, r, body)
         elif kind == "delete":
             body = None
-            self.pending = (key, body)
+            self.pending = (key, body, tag)
             s3.delete_object(Bucket="crash", Key=key)
         elif kind == "copy":
             source = r.choice(sorted(self.content))
             body = self.content[source]
             if source == key:
                 return
-            self.pending = (key, body)
+            tag = self.tags.get(source)
+            self.pending = (key, body, tag)
             r = s3.copy_object(Bucket="crash", Key=key, CopySource={"Bucket": "crash", "Key": source})
             self.keep(key, r, body)
+        elif kind == "tag":
+            key = r.choice(sorted(self.content))
+            body = self.content[key]
+            tag = r.choice([None, "set%d" % r.randrange(1000)])
+            self.pending = (key, body, tag)
+            s3.put_object_tagging(Bucket="crash", Key=key, Tagging={
+                "TagSet": [{"Key": "t", "Value": tag}] if tag else []})
         else:
             pieces = [r.randbytes(PART), self.data()]
             body = b"".join(pieces)
@@ -106,7 +118,7 @@ class Writer:
                                       Body=piece)["ETag"]
                 parts.append({"PartNumber": n, "ETag": etag})
             # Only the completion changes what the key holds.
-            self.pending = (key, body)
+            self.pending = (key, body, tag)
             r = s3.complete_multipart_upload(Bucket="crash", Key=key, UploadId=up,
                                              MultipartUpload={"Parts": parts})
             self.keep(key, r, body)
@@ -114,6 +126,7 @@ class Writer:
             self.content.pop(key, None)
         else:
             self.content[key] = body
+        self.tags[key] = tag
         self.pending = None
         self.answered[kind] = self.answered.get(kind, 0) + 1
 
@@ -145,18 +158,23 @@ class Writer:
         the change in flight had happened."""
         happened = None
         for key in self.keys:
-            got = None
+            got = tag = None
             if key in stored:
                 got = s3.get_object(Bucket="crash", Key=key)["Body"].read()
+                tags = s3.get_object_tagging(Bucket="crash", Key=key)["TagSet"]
+                tag = tags[0]["Value"] if tags else None
+            found = (digest(got), tag)
             want = self.content.get(key)
+            want = (digest(want), None if want is None else self.tags.get(key))
             if self.pending and self.pending[0] == key:
                 new = self.pending[1]
-                assert digest(got) in (digest(want), digest(new)), (
-                    "%s is neither the old nor the new object" % key)
-                if digest(want) != digest(new):
-                    happened = digest(got) == digest(new)
+                new = (digest(new), None if new is None else self.pending[2])
+                assert found in (want, new), "%s is neither the old nor the new object" % key
+                if want != new:
+                    happened = found == new
             else:
-                assert digest(got) == digest(want), "%s lost an answered change" % key
+                assert found == want, "%s lost an answered change: %r, not %r" % (key, found, want)
+            self.tags[key] = tag
             if got is None:
                 self.content.pop(key, None)
             else:

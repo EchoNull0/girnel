@@ -67,6 +67,11 @@ pub struct Version {
     pub marker: bool,
     pub entry: Entry,
     pub lock: ObjectLock,
+    pub tags: Tags,
+    /// The digest of the metadata in the file.
+    pub(super) stamp: [u8; 32],
+    /// Whether a record of changed tags belongs to this version.
+    pub(super) recorded: bool,
 }
 
 impl Version {
@@ -102,6 +107,9 @@ impl Version {
             marker: false,
             entry: Entry::from(meta),
             lock: ObjectLock::of(meta)?,
+            tags: Tags::of(meta)?,
+            stamp: sha256(&meta.encode()),
+            recorded: false,
         };
         if !rest.is_empty() {
             let mut fields = rest.strip_prefix('.')?.split('.');
@@ -170,6 +178,13 @@ impl Versions {
     pub(super) fn set_lock(&mut self, order: Order, lock: ObjectLock) {
         if let Some(v) = self.0.iter_mut().find(|v| v.order == order) {
             v.lock = lock;
+        }
+    }
+
+    pub(super) fn set_tags(&mut self, order: Order, tags: Tags) {
+        if let Some(v) = self.0.iter_mut().find(|v| v.order == order) {
+            v.tags = tags;
+            v.recorded = true;
         }
     }
 
@@ -392,6 +407,9 @@ impl Store {
             entry: Entry::from(meta),
             lock: ObjectLock::of(meta)
                 .ok_or_else(|| S3Error::internal("unreadable object lock"))?,
+            tags: Tags::of(meta).ok_or_else(|| S3Error::internal("unreadable tags"))?,
+            stamp: sha256(&meta.encode()),
+            recorded: false,
         };
         if b.versioning != Versioning::Never {
             let mut random = [0u8; 8];
@@ -402,6 +420,10 @@ impl Store {
         fs::rename(staged, objects.join(version.file_name(&meta.key)))?;
         let versions = b.objects.entry(meta.key.clone()).or_default();
         if b.versioning == Versioning::Never {
+            // The new object has the file name of the old one.
+            if versions.0.iter().any(|v| v.recorded) {
+                tags::forget(&self.bucket_dir(bucket), &version.file_name(&meta.key));
+            }
             versions.0.clear();
         }
         versions.insert(version.clone());
@@ -410,8 +432,12 @@ impl Store {
             // The new file must be on disk before the old one is gone.
             sync_dir(&objects)?;
             for old in replaced {
-                fs::remove_file(objects.join(old.file_name(&meta.key)))?;
+                let name = old.file_name(&meta.key);
+                fs::remove_file(objects.join(&name))?;
                 versions.remove(old.order);
+                if old.recorded {
+                    tags::forget(&self.bucket_dir(bucket), &name);
+                }
             }
         }
         Ok(version)
@@ -436,7 +462,7 @@ impl Store {
         key: &str,
         id: Option<&str>,
     ) -> Result<(Meta, File, Option<String>)> {
-        let (mut file, version) = {
+        let (mut file, version, tags) = {
             let buckets = self.lock();
             let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
             let version = readable(b.objects.get(key), id)?;
@@ -446,12 +472,14 @@ impl Store {
                 .join(version.file_name(key));
             // Opened under the lock; later changes do not affect it.
             let shown = (b.versioning != Versioning::Never).then(|| version.id());
-            (File::open(path)?, shown)
+            (File::open(path)?, shown, version.tags.clone())
         };
-        let meta = read_meta(&mut file)?;
+        let mut meta = read_meta(&mut file)?;
         if meta.key != key {
             return Err(S3Error::internal("object file holds a different key"));
         }
+        // As they are now, not as the object was created with.
+        tags.note(&mut meta.headers)?;
         Ok((meta, file, version))
     }
 
@@ -528,6 +556,9 @@ impl Store {
                 version.lock.allows_removal(bypass, now_ms())?;
                 let name = version.file_name(key);
                 fs::remove_file(objects.join(&name))?;
+                if version.recorded {
+                    tags::forget(&self.bucket_dir(bucket), &name);
+                }
                 if b.lock.is_some() {
                     removed = Some(name);
                 }
@@ -655,6 +686,7 @@ mod tests {
             "bkt",
             key,
             Vec::new(),
+            Tags::default(),
             free,
             &Precondition::default(),
             &mut p,

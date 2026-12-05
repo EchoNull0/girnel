@@ -90,6 +90,7 @@ impl Service {
             bucket,
             key,
             stored_headers(request)?,
+            super::tags::asked(request)?,
             checksum,
             super::lock::asked(request)?,
         )?;

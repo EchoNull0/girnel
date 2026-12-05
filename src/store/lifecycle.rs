@@ -28,6 +28,8 @@ pub struct Scope {
     pub larger: Option<u64>,
     /// Only objects smaller than this.
     pub smaller: Option<u64>,
+    /// Only objects that have all of these.
+    pub tags: Tags,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,12 +74,16 @@ impl Rule {
         self.enabled && key.starts_with(self.scope.prefix.as_deref().unwrap_or(""))
     }
 
-    fn asks_size(&self) -> bool {
-        self.scope.larger.is_some() || self.scope.smaller.is_some()
+    /// Whether the rule asks about more than the key of an object.
+    fn asks_object(&self) -> bool {
+        self.scope.larger.is_some() || self.scope.smaller.is_some() || !self.scope.tags.is_empty()
     }
 
-    fn covers_size(&self, size: u64) -> bool {
-        self.scope.larger.is_none_or(|n| size > n) && self.scope.smaller.is_none_or(|n| size < n)
+    fn covers_object(&self, version: &Version) -> bool {
+        let size = version.entry.size;
+        self.scope.larger.is_none_or(|n| size > n)
+            && self.scope.smaller.is_none_or(|n| size < n)
+            && version.tags.include(&self.scope.tags)
     }
 }
 
@@ -138,16 +144,13 @@ fn due(rules: &[Rule], key: &str, versions: &Versions, clock: Clock, now: u64) -
         _ => false,
     };
     if !latest.marker {
-        if rules
-            .iter()
-            .any(|r| r.covers_size(latest.entry.size) && expired(r))
-        {
+        if rules.iter().any(|r| r.covers_object(latest) && expired(r)) {
             out.push(Action::Expire(latest.order));
         }
     } else if older.is_empty() {
-        // A marker has no size for a rule that asks about sizes to judge.
+        // A marker has no size or tags for a rule that asks about them to judge.
         let clears = |r: &&Rule| {
-            !r.asks_size() && (r.expiration == Some(Expiration::Marker(true)) || expired(r))
+            !r.asks_object() && (r.expiration == Some(Expiration::Marker(true)) || expired(r))
         };
         if rules.iter().any(clears) {
             out.push(Action::Remove(latest.order, latest.id()));
@@ -161,9 +164,9 @@ fn due(rules: &[Rule], key: &str, versions: &Versions, clock: Clock, now: u64) -
                 rank >= n.keep.unwrap_or(0) as usize
                     && now >= clock.after(successor.entry.modified, n.days)
             }) && if version.marker {
-                !r.asks_size()
+                !r.asks_object()
             } else {
-                r.covers_size(version.entry.size)
+                r.covers_object(version)
             }
         });
         if goes && version.lock.allows_removal(false, now).is_ok() {
@@ -190,21 +193,6 @@ impl Swept {
     }
 }
 
-fn escape(s: &str) -> String {
-    hex(s.as_bytes())
-}
-
-fn unescape(s: &str) -> Option<String> {
-    if !s.len().is_multiple_of(2) || !s.is_ascii() {
-        return None;
-    }
-    let bytes = (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    String::from_utf8(bytes).ok()
-}
-
 fn encode(rules: &[Rule]) -> String {
     fn number<T: ToString>(n: Option<T>) -> String {
         n.map_or("-".into(), |n| n.to_string())
@@ -223,13 +211,13 @@ fn encode(rules: &[Rule]) -> String {
                 Some(Expiration::Date(ms)) => format!("date={ms}"),
                 Some(Expiration::Marker(on)) => format!("marker={on}"),
             };
-            [
-                escape(&r.id),
+            let mut fields = vec![
+                hex(r.id.as_bytes()),
                 r.enabled.to_string(),
                 form.into(),
                 r.scope.prefix.as_deref().map_or("-".into(), |p| {
                     // The mark keeps an empty prefix apart from no prefix.
-                    format!("={}", escape(p))
+                    format!("={}", hex(p.as_bytes()))
                 }),
                 number(r.scope.larger),
                 number(r.scope.smaller),
@@ -237,9 +225,12 @@ fn encode(rules: &[Rule]) -> String {
                 number(r.noncurrent.map(|n| n.days)),
                 number(r.noncurrent.and_then(|n| n.keep)),
                 number(r.abort),
-            ]
-            .join(" ")
-                + "\n"
+            ];
+            // Only when there are some: rules without keep their old form.
+            if !r.scope.tags.is_empty() {
+                fields.push(r.scope.tags.encode());
+            }
+            fields.join(" ") + "\n"
         })
         .collect();
     format!("{}\n{body}", hex(&sha256(body.as_bytes())))
@@ -258,7 +249,11 @@ fn decode(text: &str) -> Option<Vec<Rule>> {
     }
     body.lines()
         .map(|line| {
-            let fields: Vec<&str> = line.split(' ').collect();
+            let mut fields: Vec<&str> = line.split(' ').collect();
+            let tags = match fields.len() {
+                11 => Tags::decode(fields.pop()?)?,
+                _ => Tags::default(),
+            };
             let [
                 id,
                 enabled,
@@ -300,6 +295,7 @@ fn decode(text: &str) -> Option<Vec<Rule>> {
                     prefix,
                     larger: number(larger)?,
                     smaller: number(smaller)?,
+                    tags,
                 },
                 expiration,
                 noncurrent: number(days)?.map(|days| Noncurrent { days, keep }),
@@ -361,12 +357,12 @@ impl Store {
     pub fn expiry(&self, bucket: &str, key: &str) -> Option<(u64, String)> {
         let buckets = self.lock();
         let b = buckets.get(bucket)?;
-        let entry = b.objects.get(key)?.current()?;
+        let latest = b.objects.get(key)?.latest().filter(|v| !v.marker)?;
         b.lifecycle
             .iter()
-            .filter(|r| r.covers_key(key) && r.covers_size(entry.size))
+            .filter(|r| r.covers_key(key) && r.covers_object(latest))
             .filter_map(|r| match r.expiration? {
-                Expiration::Days(n) => Some((self.clock.after(entry.modified, n), r)),
+                Expiration::Days(n) => Some((self.clock.after(latest.entry.modified, n), r)),
                 Expiration::Date(date) => Some((date, r)),
                 Expiration::Marker(_) => None,
             })
@@ -502,6 +498,7 @@ mod tests {
             "bkt",
             key,
             Vec::new(),
+            Tags::default(),
             free,
             &Precondition::default(),
             &mut p,
@@ -551,6 +548,36 @@ mod tests {
     }
 
     #[test]
+    fn rules_by_tag_follow_changes_of_tags() {
+        let dir = scratch("tag-rules");
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        let wanted = Tags::new(vec![("class".into(), "scratch".into())]).unwrap();
+        let mut tagged = rule("");
+        tagged.scope.tags = wanted.clone();
+        tagged.expiration = Some(Expiration::Days(1));
+        s.set_lifecycle("bkt", vec![tagged.clone()]).unwrap();
+        for key in ["doomed", "spared", "late"] {
+            put(&s, key, 1);
+        }
+        for key in ["doomed", "spared"] {
+            s.set_tags("bkt", key, None, wanted.clone()).unwrap();
+        }
+        s.set_tags("bkt", "spared", None, Tags::default()).unwrap();
+        assert!(s.expiry("bkt", "doomed").is_some());
+        assert!(s.expiry("bkt", "spared").is_none());
+        drop(s);
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.lifecycle("bkt").unwrap(), [tagged]);
+        let swept = s.sweep(now_ms() + 3 * DAY);
+        assert_eq!((swept.expired, swept.failed), (1, 0));
+        assert!(s.get("bkt", "doomed", None).is_err());
+        assert!(s.get("bkt", "spared", None).is_ok());
+        assert!(s.get("bkt", "late", None).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rules_survive_encoding() {
         let rules = vec![
             Rule {
@@ -560,6 +587,7 @@ mod tests {
                     prefix: Some(String::new()),
                     larger: Some(0),
                     smaller: Some(u64::MAX),
+                    tags: Tags::new(vec![("k v".into(), "=, -".into())]).unwrap(),
                 },
                 expiration: Some(Expiration::Date(DAY)),
                 noncurrent: Some(Noncurrent {
@@ -733,7 +761,8 @@ mod tests {
         s.create_bucket("bkt").unwrap();
         let free = ObjectLock::default();
         for key in ["tmp/a", "keep/a"] {
-            s.create_upload("bkt", key, Vec::new(), None, free).unwrap();
+            s.create_upload("bkt", key, Vec::new(), Tags::default(), None, free)
+                .unwrap();
         }
         let mut r = rule("tmp/");
         r.abort = Some(7);
