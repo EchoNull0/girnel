@@ -159,6 +159,16 @@ Known limits:
 - Killing the server in the middle of writes, form uploads and changes of what is
   kept about buckets is tested; resistance to power loss is not.
 
+## Programs tried
+
+CI runs rclone 1.76.0 and restic 0.20.0 against the server: syncing and checking
+a tree with awkward names, multipart and server-side copies, links, versions,
+and for restic backup, restore, prune and a server killed during a backup.
+
+With `provider = AWS` and a plain `http://` endpoint, rclone also needs
+`use_unsigned_payload = true`; without it uploads fail inside rclone before they
+are sent. `provider = Other` needs nothing of the kind.
+
 ## Speed
 
 See [BENCHMARKS.md](BENCHMARKS.md) for what has been measured, and what has not.
@@ -182,6 +192,7 @@ test found this.
     python3 tools/browser-test.py target/release/girnel  # a page in Chromium, Firefox, WebKit; needs boto3, playwright
     python3 tools/fuzz-test.py target/release/girnel     # 20000 damaged requests; no panic, no 5xx but 501
     python3 tools/full-disk-test.py target/release/girnel  # writes that fail for lack of room; needs boto3
+    python3 tools/client-test.py target/release/girnel RCLONE RESTIC  # paths of the two programs
     python3 tools/shutdown-test.py target/release/girnel  # stops a busy server by signal; needs boto3
     python3 tools/soak-test.py target/release/girnel 30  # minutes of mixed work; memory, open files, leftovers; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
