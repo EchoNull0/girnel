@@ -21,3 +21,4 @@ jobs:
       - run: cargo build --release --locked
       - run: python -m pip install boto3
       - run: python tools/sdk-test.py target/release/girnel
+      - run: python tools/crash-test.py target/release/girnel 15

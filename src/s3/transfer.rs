@@ -4,6 +4,9 @@ use super::*;
 use crate::store::Meta;
 use crate::util::parse_http_date;
 
+/// The largest answer read into memory before it is sent.
+const CHECKED_FIRST: u64 = 1024 * 1024;
+
 #[derive(Debug, PartialEq)]
 enum Condition {
     Holds,
@@ -131,7 +134,7 @@ impl Service {
         if !matches!(query.get("versionId")?, None | Some("null")) {
             return Err(S3Error::new(404, "NoSuchVersion", "Unknown version id"));
         }
-        let (meta, mut file) = self.store.get(bucket, key)?;
+        let (meta, file) = self.store.get(bucket, key)?;
         match evaluate(|n| request.header(n), &meta.etag(), meta.modified) {
             Condition::Holds => {}
             Condition::NotModified => {
@@ -189,8 +192,14 @@ impl Service {
         }
         r.headers.extend(meta.headers.iter().cloned());
         if request.method == "GET" {
-            file.seek(SeekFrom::Start(start))?;
-            r.content = Content::File(file, length);
+            let mut data = Data::new(file, &meta, start, length)?;
+            // A small answer is read and checked before any of it is promised,
+            // so that damage becomes an error response.
+            r.content = if length <= CHECKED_FIRST {
+                Content::Bytes(data.chunk(CHECKED_FIRST as usize)?)
+            } else {
+                Content::Stored(data)
+            };
         }
         Ok(r)
     }

@@ -14,8 +14,10 @@
 //! Everything is flushed before a request is answered.
 
 mod multipart;
+mod verify;
 
 pub use multipart::{Chosen, MAX_PARTS, PartInfo, Upload};
+pub use verify::{Data, Report, scrub};
 
 use crate::body::{Digests, Expect, Mode, Payload};
 use crate::error::{Result, S3Error};
@@ -510,12 +512,13 @@ impl Store {
             let b = buckets
                 .get_mut(bucket)
                 .ok_or_else(S3Error::no_such_bucket)?;
-            if !b.objects.contains_key(key) {
-                return Ok(());
+            if b.objects.contains_key(key) {
+                fs::remove_file(objects.join(object_name(key)))?;
+                b.objects.remove(key);
             }
-            fs::remove_file(objects.join(object_name(key)))?;
-            b.objects.remove(key);
         }
+        // Flushed even when there was nothing to remove: another request may
+        // have removed it and not flushed yet.
         sync_if_present(&objects)?;
         Ok(())
     }

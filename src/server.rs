@@ -2,15 +2,16 @@
 //! pulls the body as it needs it; an unauthorized body is never read.
 
 use crate::s3::{Content, Request, Service};
+use crate::store::Data;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::header::{CONNECTION, HeaderName, HeaderValue};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -20,17 +21,20 @@ use tokio::sync::Semaphore;
 const MAX_CONNECTIONS: usize = 256;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const READ_CHUNK: u64 = 128 * 1024;
+const READ_CHUNK: usize = 128 * 1024;
 
 struct BodyReader {
     body: Incoming,
     runtime: Handle,
     pending: Bytes,
+    /// Set once the body is asked for, which is when `100 Continue` goes out.
+    wanted: Arc<AtomicBool>,
 }
 
 impl BufRead for BodyReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.pending.is_empty() {
+            self.wanted.store(true, Ordering::Relaxed);
             let body = &mut self.body;
             let frame = self
                 .runtime
@@ -73,7 +77,7 @@ impl Read for BodyReader {
 
 enum Reply {
     Bytes(Option<Bytes>),
-    File { file: File, left: u64 },
+    Stored(Data),
 }
 
 impl Body for Reply {
@@ -86,26 +90,17 @@ impl Body for Reply {
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         Poll::Ready(match &mut *self {
             Reply::Bytes(b) => b.take().map(|b| Ok(Frame::data(b))),
-            Reply::File { left: 0, .. } => None,
-            // A short read of a local file; does not wait on the network.
-            Reply::File { file, left } => {
-                let mut chunk = vec![0; (*left).min(READ_CHUNK) as usize];
-                Some(match file.read_exact(&mut chunk) {
-                    Ok(()) => {
-                        *left -= chunk.len() as u64;
-                        Ok(Frame::data(chunk.into()))
-                    }
-                    // Breaks the connection: the client sees a short body.
-                    Err(e) => Err(e),
-                })
-            }
+            Reply::Stored(data) if data.left() == 0 => None,
+            // A short read of a local file; does not wait on the network. An
+            // error breaks the connection: the client sees a short body.
+            Reply::Stored(data) => Some(data.chunk(READ_CHUNK).map(|c| Frame::data(c.into()))),
         })
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             Reply::Bytes(b) => SizeHint::with_exact(b.as_ref().map_or(0, |b| b.len() as u64)),
-            Reply::File { left, .. } => SizeHint::with_exact(*left),
+            Reply::Stored(data) => SizeHint::with_exact(data.left()),
         }
     }
 }
@@ -134,7 +129,18 @@ async fn respond(
         query: head.uri.query().unwrap_or("").to_string(),
         headers,
     };
+    // A client that sent `Expect: 100-continue` and gets its answer without the
+    // 100 must not reuse the connection. The AWS SDK for Python otherwise keeps
+    // the status of this answer and reports it for the next request, even one
+    // that failed or was never answered.
+    let expects = request
+        .headers
+        .iter()
+        .any(|(n, v)| n == "expect" && v.eq_ignore_ascii_case("100-continue"));
+    let empty = body.is_end_stream();
+    let wanted = Arc::new(AtomicBool::new(false));
     let reader = BodyReader {
+        wanted: wanted.clone(),
         body,
         runtime: Handle::current(),
         pending: Bytes::new(),
@@ -153,10 +159,14 @@ async fn respond(
         };
         out.headers_mut().append(name, value);
     }
+    if expects && (empty || !wanted.load(Ordering::Relaxed)) {
+        out.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
     *out.body_mut() = match response.content {
         Content::Empty => Reply::Bytes(None),
         Content::Bytes(b) => Reply::Bytes(Some(b.into())),
-        Content::File(file, left) => Reply::File { file, left },
+        Content::Stored(data) => Reply::Stored(data),
     };
     out
 }

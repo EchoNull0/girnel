@@ -9,11 +9,10 @@ mod transfer;
 use crate::auth::{self, Credentials, Signed};
 use crate::body::{self, Expect, Payload};
 use crate::error::{Result, S3Error};
-use crate::store::{Entry, MAX_OBJECT, Store, rolled_up};
+use crate::store::{Data, Entry, MAX_OBJECT, Store, rolled_up};
 use crate::util::{base64_decode, hex, http_date, iso8601, now_ms, percent_decode, uri_encode};
 use crate::xml::Xml;
-use std::fs::File;
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{BufRead, Read};
 
 /// Room for a completion listing the most parts, with their checksums.
 const MAX_XML_BODY: u64 = 4 * 1024 * 1024;
@@ -46,8 +45,8 @@ pub struct Request {
 pub enum Content {
     Empty,
     Bytes(Vec<u8>),
-    /// `size` bytes from the current position of the file.
-    File(File, u64),
+    /// Stored data, read and checked as it is sent.
+    Stored(Data),
 }
 
 pub struct Response {

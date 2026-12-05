@@ -69,7 +69,7 @@ fn part_name(number: u32) -> String {
     format!("part-{number:05}")
 }
 
-fn read_info(dir: &Path) -> io::Result<Meta> {
+pub(super) fn read_info(dir: &Path) -> io::Result<Meta> {
     read_meta(&mut File::open(dir.join("info"))?)
 }
 
@@ -149,9 +149,25 @@ impl Store {
         number: u32,
         payload: &mut Payload<R>,
     ) -> Result<(PartInfo, Digests)> {
+        self.store_part(bucket, key, id, number, payload, None)
+    }
+
+    /// `put_part`, refusing data whose SHA-256 is not `expected`.
+    fn store_part<R: BufRead>(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        number: u32,
+        payload: &mut Payload<R>,
+        expected: Option<[u8; 32]>,
+    ) -> Result<(PartInfo, Digests)> {
         let (dir, _) = self.upload(bucket, key, id)?;
         let mut staged = self.stage()?;
         let digests = staged.fill(payload, MAX_OBJECT)?;
+        if expected.is_some_and(|e| e != digests.sha256) {
+            return Err(S3Error::internal("the copy source is damaged"));
+        }
         let meta = Meta {
             key: key.to_string(),
             size: digests.length,
@@ -206,7 +222,10 @@ impl Store {
         }
         file.seek(SeekFrom::Start(start))?;
         let mut payload = reread(file, length);
-        Ok(self.put_part(to.0, to.1, id, number, &mut payload)?.0)
+        // Only a copy of the whole source can be checked against its digest.
+        let expected = (start == 0 && length == source.size).then_some(source.sha256);
+        let stored = self.store_part(to.0, to.1, id, number, &mut payload, expected)?;
+        Ok(stored.0)
     }
 
     /// Joins the chosen parts into the object and ends the upload.

@@ -144,6 +144,56 @@ def multipart(s3, server):
         s3.delete_object(Bucket="demo", Key=key)
 
 
+def early_answers(s3):
+    """An answer given without 100 Continue closes the connection, so that the
+    SDK cannot carry its status over to the next request."""
+    def closed(r):
+        return r["ResponseMetadata"]["HTTPHeaders"].get("connection") == "close"
+    assert closed(s3.put_object(Bucket="demo", Key="empty", Body=io.BytesIO(b"")))
+    r = s3.put_object(Bucket="demo", Key="empty", Body=b"")
+    assert closed(r) and r["ETag"] == '"%s"' % hashlib.md5(b"").hexdigest()
+    try:
+        s3.put_object(Bucket="other", Key="k", Body=b"unread")
+    except ClientError as e:
+        assert e.response["Error"]["Code"] == "NoSuchBucket" and closed(e.response), e.response
+    else:
+        raise AssertionError("expected NoSuchBucket")
+    assert not closed(s3.put_object(Bucket="demo", Key="empty", Body=b"read")), "kept alive"
+    s3.put_object(Bucket="demo", Key="empty", Body=b"")
+
+
+def scrub(binary, data):
+    r = subprocess.run([binary, "scrub", data], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def damage(binary, data):
+    """Flipped bits on disk are reported, and never served as a good answer."""
+    server = Server(binary, data)
+    try:
+        s3 = server.client()
+        s3.create_bucket(Bucket="demo")
+        s3.put_object(Bucket="demo", Key="small", Body=b"s" * 100)
+        s3.put_object(Bucket="demo", Key="large", Body=b"l" * (3 * 1024 * 1024))
+        assert scrub(binary, data)[0] == 2, "a scrub must refuse a directory in use"
+        objects = os.path.join(data, "buckets", "demo", "objects")
+        for key in ("small", "large"):
+            with open(os.path.join(objects, hashlib.sha256(key.encode()).hexdigest()), "r+b") as f:
+                f.seek(7)
+                f.write(b"X")
+        expect("InternalError", s3.get_object, Bucket="demo", Key="small")
+        try:
+            s3.get_object(Bucket="demo", Key="large")["Body"].read()
+        except Exception as e:
+            print("damaged large object refused:", type(e).__name__)
+        else:
+            raise AssertionError("damaged data was served as complete")
+    finally:
+        server.stop()
+    status, out = scrub(binary, data)
+    assert status == 1 and "2 objects" in out and "2 damaged" in out, (status, out)
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     data = tempfile.mkdtemp(prefix="girnel-sdk-")
@@ -183,6 +233,7 @@ def main():
         assert s3.get_object(Bucket="demo", Key="big")["Body"].read() == big
         s3.put_object(Bucket="demo", Key="empty", Body=b"")
         assert s3.get_object(Bucket="demo", Key="empty")["Body"].read() == b""
+        early_answers(s3)
 
         expect("NoSuchKey", s3.get_object, Bucket="demo", Key="nothing")
         expect("404", s3.head_object, Bucket="demo", Key="nothing")
@@ -243,6 +294,9 @@ def main():
         s3.delete_bucket(Bucket="demo")
         assert s3.list_buckets()["Buckets"] == []
         assert os.listdir(os.path.join(data, "tmp")) == []
+        server.stop()
+        assert scrub(binary, data)[0] == 0
+        damage(binary, data)
         print("sdk test: ok")
     finally:
         server.stop()
