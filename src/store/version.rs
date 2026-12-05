@@ -770,7 +770,10 @@ mod tests {
         let s = Store::open(&dir).unwrap();
         assert_eq!(s.versioning("bkt").unwrap(), Versioning::Enabled);
         assert_eq!(lines(&s, "", "", 100), before);
-        assert!(crate::store::scrub(&dir).is_err(), "the store is open");
+        assert!(
+            crate::store::scrub(&dir, false).is_err(),
+            "the store is open"
+        );
         assert_eq!(read(&s, "k", Some("null")), Ok(b"plain".to_vec()));
         assert_eq!(read(&s, "k", Some(&one)), Ok(b"one".to_vec()));
 
@@ -804,7 +807,7 @@ mod tests {
             2
         );
         drop(s);
-        let report = crate::store::scrub(&dir).unwrap();
+        let report = crate::store::scrub(&dir, false).unwrap();
         assert!(report.damaged.is_empty(), "{:?}", report.damaged);
         fs::remove_dir_all(dir).unwrap();
     }

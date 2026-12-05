@@ -8,7 +8,8 @@ the server is killed at a random moment. The bucket starts unversioned, is then
 versioned and later suspended. One more writer places and lifts legal holds in
 a bucket with object lock and tries to delete what is held. After the restart every answered change must be
 there, including every version that was given an id; the one change each writer had in flight must have happened
-completely or not at all; and a scrub must find nothing damaged.
+completely or not at all; and a scrub must find nothing damaged, neither after
+the kill nor, run with --live, beside the writing server.
 
 This covers the death of the process. It says nothing about power loss, where
 what was flushed is up to the operating system and the disk.
@@ -244,6 +245,20 @@ class Holder:
         self.pending = None
 
 
+class LiveScrub:
+    """Scrubs again and again while the writers work and the server is killed."""
+
+    def __init__(self):
+        self.runs, self.error = 0, None
+
+    def run(self, binary, data, stop):
+        while not stop.is_set() and self.error is None:
+            r = subprocess.run([binary, "scrub", data, "--live"], capture_output=True, text=True)
+            self.runs += 1
+            if r.returncode != 0:
+                self.error = r.stdout + r.stderr
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 30
@@ -259,6 +274,7 @@ def main():
         server.client().create_bucket(Bucket="crash")
         server.client().create_bucket(Bucket="vault", ObjectLockEnabledForBucket=True)
         holder = Holder(seed)
+        live = LiveScrub()
         for round_number in range(rounds):
             state = {rounds // 4: "Enabled", rounds * 3 // 4: "Suspended"}.get(round_number)
             if state:
@@ -267,6 +283,7 @@ def main():
             stop = threading.Event()
             threads = [threading.Thread(target=w.run, args=(server.client(), stop)) for w in writers]
             threads.append(threading.Thread(target=holder.run, args=(server.client(), stop)))
+            threads.append(threading.Thread(target=live.run, args=(binary, data, stop)))
             for t in threads:
                 t.start()
             time.sleep(timing.uniform(0.05, 2.0))
@@ -274,6 +291,7 @@ def main():
             log = server.stop()
             for t in threads:
                 t.join()
+            assert live.error is None, "a live scrub found fault: " + live.error
             for w in writers + [holder]:
                 assert w.error is None, "request failed while the server ran: %r" % w.error
             assert "damaged" not in log and "skipping" not in log and "I/O error" not in log, log
@@ -310,6 +328,7 @@ def main():
         print("versions with ids kept: %d" % sum(len(w.versions) for w in writers))
         print("holds changed: %(locked)d, deletions of held versions refused: %(refused)d"
               % holder.counts)
+        print("live scrubs beside the writers: %d" % live.runs)
         print("crash test: ok, %d rounds" % rounds)
     finally:
         server.stop()

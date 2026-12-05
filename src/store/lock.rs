@@ -504,9 +504,12 @@ mod tests {
                 .join(object_name("c"))
                 .exists()
         );
-        assert!(crate::store::scrub(&dir).is_err(), "the store is open");
+        assert!(
+            crate::store::scrub(&dir, false).is_err(),
+            "the store is open"
+        );
         drop(s);
-        assert!(crate::store::scrub(&dir).unwrap().damaged.is_empty());
+        assert!(crate::store::scrub(&dir, false).unwrap().damaged.is_empty());
 
         // A damaged record must not read as no protection.
         let locks = dir.join("buckets/bkt/locks");
@@ -520,7 +523,7 @@ mod tests {
         raw[0] ^= 1;
         fs::write(&record, raw).unwrap();
         assert!(Store::open(&dir).is_err());
-        assert_eq!(crate::store::scrub(&dir).unwrap().damaged.len(), 1);
+        assert_eq!(crate::store::scrub(&dir, false).unwrap().damaged.len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

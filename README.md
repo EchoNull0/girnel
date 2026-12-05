@@ -51,6 +51,7 @@ TLS proxy in front.
   delivered as a complete answer: objects up to 1 MiB give an error, larger ones
   are cut off before the end.
 - `girnel scrub ./data` reads and checks every stored byte, changing nothing.
+  With `--live` it does so beside a running server.
 
 Not yet: MFA delete, ACLs, policies, tagging of buckets, storage classes (and so
 lifecycle transitions), encryption, CORS, browser form uploads, Signature
@@ -96,7 +97,9 @@ Known limits:
 - Object lock holds against requests to the server. Whoever can write to the
   data directory can remove anything, and retention is judged by the clock of
   the machine. A year of default retention is 365 days.
-- A scrub needs the server stopped, and nothing repairs what it finds.
+- Nothing repairs what a scrub finds. A live scrub may or may not check what
+  is written or removed while it runs, and it reads as fast as it can, in
+  competition with the server.
 - Completing a multipart upload writes the whole object again, so it needs the
   free space twice for a moment, and a very large one may outlast a client's
   timeout.

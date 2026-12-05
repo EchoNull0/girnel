@@ -6,6 +6,7 @@ use super::multipart::read_info;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
+use std::os::unix::fs::MetadataExt;
 
 const CHUNK: usize = 256 * 1024;
 
@@ -68,17 +69,67 @@ pub struct Report {
     pub objects: u64,
     pub parts: u64,
     pub bytes: u64,
+    /// Files and uploads that a server removed during a live scrub, before they
+    /// could be checked.
+    pub gone: u64,
     pub damaged: Vec<(PathBuf, String)>,
+    /// A server may be changing the directory.
+    live: bool,
 }
+
+/// How often a live scrub looks again at a name that was missing and is back.
+const RETRIES: usize = 3;
 
 impl Report {
     fn bad(&mut self, path: &Path, why: impl ToString) {
         self.damaged.push((path.to_path_buf(), why.to_string()));
     }
 
-    /// Reads a whole object or part file and returns its metadata if sound.
-    fn file(&mut self, path: &Path) -> Option<Meta> {
-        let checked = File::open(path).and_then(|mut file| {
+    /// Whether `error` only says that a running server has removed `path`
+    /// since it was seen. The server removes and replaces whole files and
+    /// directories, by one rename or unlink each.
+    fn removed(&self, path: &Path, error: &io::Error) -> bool {
+        self.live
+            && error.kind() == io::ErrorKind::NotFound
+            && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
+
+    /// Runs `read` on `path`; `None` if `path` was removed meanwhile. A name
+    /// that is back after it was missing has been written again, and is read
+    /// again.
+    fn present<T>(
+        &self,
+        path: &Path,
+        read: impl Fn(&Path) -> io::Result<T>,
+    ) -> Option<io::Result<T>> {
+        let mut tries = 0;
+        loop {
+            match read(path) {
+                Err(e) if self.removed(path, &e) => return None,
+                Err(e) if self.live && e.kind() == io::ErrorKind::NotFound && tries < RETRIES => {
+                    tries += 1
+                }
+                other => return Some(other),
+            }
+        }
+    }
+
+    /// For a file that every bucket or upload directory `dir` has: after it
+    /// could not be found, reports it unless the directory went with it. The
+    /// same directory seen before and after cannot have been moved in between.
+    fn required(&mut self, dir: &Path, file: &Path) {
+        let seen = || fs::symlink_metadata(dir).ok().map(|m| (m.dev(), m.ino()));
+        let before = seen();
+        let absent = fs::symlink_metadata(file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if absent && before.is_some() && seen() == before {
+            self.bad(file, "missing");
+        }
+    }
+
+    /// Reads a whole object or part file.
+    fn file(&mut self, path: &Path) -> Seen {
+        let checked = self.present(path, |path| {
+            let mut file = File::open(path)?;
             let meta = read_meta(&mut file)?;
             let mut data = Data::new(file, &meta, 0, meta.size)?;
             loop {
@@ -89,27 +140,33 @@ impl Report {
             }
         });
         match checked {
-            Ok(meta) => {
+            Some(Ok(meta)) => {
                 self.bytes += meta.size;
-                Some(meta)
+                Seen::Sound(meta)
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 self.bad(path, e);
-                None
+                Seen::Damaged
+            }
+            None => {
+                self.gone += 1;
+                Seen::Gone
             }
         }
     }
 
     fn bucket(&mut self, dir: &Path) -> io::Result<()> {
         let created = dir.join("created");
-        match fs::read_to_string(&created) {
-            Ok(text) if text.trim().parse::<u64>().is_ok() => {}
-            Ok(_) => self.bad(&created, "not a creation time"),
-            Err(e) => self.bad(&created, e),
+        match self.present(&created, |p| fs::read_to_string(p)) {
+            Some(Ok(text)) if text.trim().parse::<u64>().is_ok() => {}
+            Some(Ok(_)) => self.bad(&created, "not a creation time"),
+            Some(Err(e)) => self.bad(&created, e),
+            None => self.required(dir, &created),
         }
         for path in entries(&dir.join("objects"))? {
-            self.objects += 1;
-            if let Some(meta) = self.file(&path)
+            let seen = self.file(&path);
+            self.objects += u64::from(!matches!(seen, Seen::Gone));
+            if let Seen::Sound(meta) = seen
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -151,29 +208,49 @@ impl Report {
             return Ok(());
         }
         for upload in entries(&uploads)? {
-            let info = upload.join("info");
-            // The information file has no data, only metadata with its digest.
-            let key = match read_info(&upload) {
-                Ok(meta) => Some(meta.key),
-                Err(e) => {
-                    self.bad(&info, e);
-                    None
-                }
-            };
-            for path in entries(&upload)? {
-                if path == info {
-                    continue;
-                }
-                self.parts += 1;
-                if let Some(meta) = self.file(&path)
-                    && key.as_ref().is_some_and(|k| *k != meta.key)
-                {
-                    self.bad(&path, "the part belongs to another key");
-                }
+            match self.upload(&upload) {
+                // Completed or aborted.
+                Err(e) if self.removed(&upload, &e) => self.gone += 1,
+                other => other?,
             }
         }
         Ok(())
     }
+
+    fn upload(&mut self, upload: &Path) -> io::Result<()> {
+        let info = upload.join("info");
+        // The information file has no data, only metadata with its digest.
+        let key = match self.present(&info, |_| read_info(upload)) {
+            Some(Ok(meta)) => Some(meta.key),
+            Some(Err(e)) => {
+                self.bad(&info, e);
+                None
+            }
+            None => {
+                self.required(upload, &info);
+                None
+            }
+        };
+        for path in entries(upload)? {
+            if path == info {
+                continue;
+            }
+            let seen = self.file(&path);
+            self.parts += u64::from(!matches!(seen, Seen::Gone));
+            if let Seen::Sound(meta) = seen
+                && key.as_ref().is_some_and(|k| *k != meta.key)
+            {
+                self.bad(&path, "the part belongs to another key");
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Seen {
+    Sound(Meta),
+    Damaged,
+    Gone,
 }
 
 fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -185,21 +262,32 @@ fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Reads every stored byte under the data directory `root` and checks it.
-/// Changes nothing. Fails if a server is using the directory.
-pub fn scrub(root: &Path) -> io::Result<Report> {
+/// Changes nothing. Fails if a server is using the directory, unless `live`:
+/// then a server may go on changing it, and what is written or removed during
+/// the scrub may or may not be checked.
+pub fn scrub(root: &Path, live: bool) -> io::Result<Report> {
     let lock = OpenOptions::new()
         .read(true)
         .open(root.join("lock"))
         .map_err(|e| io::Error::new(e.kind(), format!("not a girnel data directory: {e}")))?;
-    lock.try_lock()
-        .map_err(|_| io::Error::other("the data directory is in use by another process"))?;
-    let mut report = Report::default();
+    if !live {
+        lock.try_lock()
+            .map_err(|_| io::Error::other("the data directory is in use by another process"))?;
+    }
+    let mut report = Report {
+        live,
+        ..Report::default()
+    };
     for dir in entries(&root.join("buckets"))? {
         let name = dir.file_name().and_then(|n| n.to_str());
         if !name.is_some_and(valid_bucket_name) {
             report.bad(&dir, "not a bucket");
         } else if let Err(e) = report.bucket(&dir) {
-            report.bad(&dir, e);
+            if report.removed(&dir, &e) {
+                report.gone += 1;
+            } else {
+                report.bad(&dir, e);
+            }
         }
     }
     Ok(report)
@@ -246,7 +334,7 @@ mod tests {
     fn damaged_data_is_found() {
         let dir = std::env::temp_dir().join(format!("girnel-test-{}-scrub", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        assert!(scrub(&dir).is_err());
+        assert!(scrub(&dir, false).is_err());
         assert!(!dir.exists(), "a scrub creates nothing");
         let s = Store::open(&dir).unwrap();
         s.create_bucket("bkt").unwrap();
@@ -264,10 +352,10 @@ mod tests {
             .unwrap();
         let mut p = Payload::new(&b"part"[..], Mode::Plain(None), Expect::default());
         s.put_part("bkt", "up", &id, 1, &mut p).unwrap();
-        assert!(scrub(&dir).is_err(), "not while the store is open");
+        assert!(scrub(&dir, false).is_err(), "not while the store is open");
         drop(s);
 
-        let report = scrub(&dir).unwrap();
+        let report = scrub(&dir, false).unwrap();
         assert_eq!((report.objects, report.parts, report.bytes), (2, 1, 14));
         assert!(report.damaged.is_empty(), "{:?}", report.damaged);
 
@@ -275,7 +363,7 @@ mod tests {
         let part = dir.join("buckets/bkt/uploads").join(&id).join("part-00001");
         flip(&object, 9);
         flip(&part, 0);
-        let report = scrub(&dir).unwrap();
+        let report = scrub(&dir, false).unwrap();
         let found: Vec<_> = report.damaged.iter().map(|d| &d.0).collect();
         assert_eq!(found, [&object, &part]);
 
@@ -303,6 +391,96 @@ mod tests {
                 .is_err()
         );
         assert_eq!(s.list_parts("bkt", "up", &id).unwrap().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_scrub_forgives_only_what_is_gone() {
+        let dir = std::env::temp_dir().join(format!("girnel-test-{}-live", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        put(&s, "k", b"0123456789");
+        let objects = dir.join("buckets/bkt/objects");
+        let mut report = Report {
+            live: true,
+            ..Report::default()
+        };
+        assert!(matches!(report.file(&objects.join("removed")), Seen::Gone));
+        assert!(report.damaged.is_empty());
+        // A name that stays and leads nowhere is damage.
+        let dangling = objects.join("dangling");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
+        assert!(matches!(report.file(&dangling), Seen::Damaged));
+        fs::remove_file(&dangling).unwrap();
+        // So is a missing file in a bucket that is still there.
+        fs::remove_file(dir.join("buckets/bkt/created")).unwrap();
+        let found = scrub(&dir, true).unwrap();
+        assert_eq!((found.objects, found.damaged.len()), (1, 1));
+        let upload = dir.join("buckets/bkt/uploads/left");
+        fs::create_dir_all(&upload).unwrap();
+        assert_eq!(scrub(&dir, true).unwrap().damaged.len(), 2);
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_scrub_finds_nothing_wrong_with_a_busy_store() {
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("girnel-test-{}-busy", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        let stop = AtomicBool::new(false);
+        let (scrubs, gone) = std::thread::scope(|scope| {
+            // Objects that come, change and go.
+            scope.spawn(|| {
+                let always = Precondition::default();
+                for n in 0.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let key = format!("k{}", n % 5);
+                    put(&s, &key, &[7; 1000]);
+                    if n % 3 == 0 {
+                        s.delete("bkt", &key, None, false, &always).unwrap();
+                    }
+                }
+            });
+            // Uploads and whole buckets that come and go.
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let id = s
+                        .create_upload(
+                            "bkt",
+                            "up",
+                            Vec::new(),
+                            Tags::default(),
+                            None,
+                            ObjectLock::default(),
+                        )
+                        .unwrap();
+                    let mut p = Payload::new(&b"part"[..], Mode::Plain(None), Expect::default());
+                    s.put_part("bkt", "up", &id, 1, &mut p).unwrap();
+                    s.abort_upload("bkt", "up", &id).unwrap();
+                    s.create_bucket("brief").unwrap();
+                    s.delete_bucket("brief").unwrap();
+                }
+            });
+            let started = std::time::Instant::now();
+            let (mut scrubs, mut gone, mut found) = (0, 0, Vec::new());
+            while found.is_empty() && started.elapsed() < std::time::Duration::from_secs(3) {
+                let report = scrub(&dir, true).unwrap();
+                scrubs += 1;
+                gone += report.gone;
+                found = report.damaged;
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(found.is_empty(), "{found:?}");
+            (scrubs, gone)
+        });
+        eprintln!("{scrubs} live scrubs, {gone} things gone under them");
+        drop(s);
         fs::remove_dir_all(dir).unwrap();
     }
 }

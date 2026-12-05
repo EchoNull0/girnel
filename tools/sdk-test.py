@@ -488,8 +488,8 @@ def tagging(s3, server):
     return after
 
 
-def scrub(binary, data):
-    r = subprocess.run([binary, "scrub", data], capture_output=True, text=True)
+def scrub(binary, data, *options):
+    r = subprocess.run([binary, "scrub", data, *options], capture_output=True, text=True)
     return r.returncode, r.stdout
 
 
@@ -507,6 +507,8 @@ def damage(binary, data):
             with open(os.path.join(objects, hashlib.sha256(key.encode()).hexdigest()), "r+b") as f:
                 f.seek(7)
                 f.write(b"X")
+        status, out = scrub(binary, data, "--live")
+        assert status == 1 and "2 objects" in out and "2 damaged" in out, (status, out)
         expect("InternalError", s3.get_object, Bucket="demo", Key="small")
         try:
             s3.get_object(Bucket="demo", Key="large")["Body"].read()

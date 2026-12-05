@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "usage: girnel serve DIR [--listen ADDRESS:PORT] [--test-lifecycle-day SECONDS]
-       girnel scrub DIR
+       girnel scrub DIR [--live]
 
 Serves the S3 API for the data directory DIR (default address 127.0.0.1:9000).
 Credentials come from GIRNEL_ACCESS_KEY and GIRNEL_SECRET_KEY; without them they
@@ -20,8 +20,10 @@ Lifecycle rules are applied every hour, the first time a minute after start.
 --test-lifecycle-day makes a day of the rules last that many seconds, so that
 they DELETE DATA early. It is for tests only.
 
-scrub reads and checks everything stored in DIR, changing nothing; stop the
-server first. It exits with status 1 if it finds damage.";
+scrub reads and checks everything stored in DIR, changing nothing. It exits
+with status 1 if it finds damage. It refuses a directory that a server is using
+unless --live is given; then the server goes on serving, and what it writes or
+removes during the scrub may or may not be checked.";
 
 fn random_hex(bytes: usize) -> io::Result<String> {
     let mut raw = vec![0; bytes];
@@ -109,8 +111,8 @@ fn run(dir: PathBuf, listen: String, test_day: Option<u64>) -> io::Result<()> {
     })
 }
 
-fn scrub(dir: &Path) -> ExitCode {
-    match girnel::store::scrub(dir) {
+fn scrub(dir: &Path, live: bool) -> ExitCode {
+    match girnel::store::scrub(dir, live) {
         Ok(report) => {
             for (path, why) in &report.damaged {
                 println!("damaged: {}: {why}", path.display());
@@ -122,6 +124,9 @@ fn scrub(dir: &Path) -> ExitCode {
                 report.bytes,
                 report.damaged.len()
             );
+            if report.gone > 0 {
+                println!("{} removed before they could be checked", report.gone);
+            }
             if report.damaged.is_empty() {
                 ExitCode::SUCCESS
             } else {
@@ -143,7 +148,8 @@ fn main() -> ExitCode {
         ExitCode::from(2)
     };
     let (dir, mut options) = match args[..] {
-        ["scrub", dir] => return scrub(Path::new(dir)),
+        ["scrub", dir] => return scrub(Path::new(dir), false),
+        ["scrub", dir, "--live"] => return scrub(Path::new(dir), true),
         ["serve", dir, ref options @ ..] => (dir, options),
         _ => return usage(),
     };
