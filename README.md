@@ -59,10 +59,12 @@ Known limits:
 ## A note for users of the AWS SDK for Python
 
 After an upload whose `Expect: 100-continue` is answered without the `100` (an
-empty file, for instance), botocore 1.42.97 keeps that status for the next upload
-on the same connection, and reports success even if that one fails or is never
-answered. Girnel closes the connection after every such answer, which avoids it.
-The crash test found this.
+empty file, for instance), older versions of botocore keep that status for the
+next upload on the same connection, and can report success even if that one fails
+or is never answered. Seen with 1.42.97; 1.44.19 behaves correctly, since the
+[upstream fix](https://github.com/boto/botocore/pull/3784). Girnel closes the
+connection after every such answer, which protects older versions too. The crash
+test found this.
 
 ## Tests
 
