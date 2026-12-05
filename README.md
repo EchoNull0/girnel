@@ -48,6 +48,15 @@ TLS proxy in front.
   headers on other answers, refusals included. The rules only tell browsers
   which pages may read answers; every request but the preflight still needs a
   signature, so a page uses presigned URLs or signs with credentials of its own.
+- Uploads by HTML forms (`POST` to a bucket) allowed by a policy signed with
+  Signature Version 4, as `generate_presigned_post` of the AWS SDK for Python
+  makes it. The policy must name the bucket and have a condition for every field
+  of the form but the file, the policy, the signature and `x-ignore-*`, checksums
+  included. Success status, redirect, `${filename}`, size range, tags, metadata
+  and checksums work. Forms signed with Signature Version 2, anonymous ones, and
+  fields for ACLs other than `private`, encryption or object lock are refused.
+  Stored metadata of a form must be printable ASCII, and a form holds until its
+  policy expires, however far away that is.
 - Lifecycle rules: expiry of objects after days or from a date, expiry of
   noncurrent versions (keeping some newer ones if asked), removal of delete
   markers that hide nothing, and aborting unfinished multipart uploads, chosen
@@ -144,10 +153,13 @@ test found this.
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
 of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
 the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
-`test_s3.py`, 346 pass today; the names are in `tools/s3tests-passing.txt`, and
+`test_s3.py`, 347 pass today; the names are in `tools/s3tests-passing.txt`, and
 losing one of them is an error. (Three more, of the `x-amz-expiration` header, pass
 on a server with days of normal length.) Most of the rest exercise features listed above
-as missing.
+as missing. The tests of form uploads sign with Signature Version 2;
+`tools/s3tests_v4forms.py` signs them again for a run of those alone, where 30 of
+40 pass. The others need anonymous access (5), encryption (4) or a checksum field
+that their policy does not mention (1).
 
 Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
 

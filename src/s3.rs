@@ -7,6 +7,7 @@ mod cors;
 mod lifecycle;
 mod lock;
 mod multipart;
+mod post;
 mod tags;
 mod transfer;
 mod versions;
@@ -279,6 +280,25 @@ impl Service {
             return self.preflight(request, &String::from_utf8_lossy(bucket));
         }
         let mut query = Query::parse(&request.query)?;
+        // A form carries its own authority, in a signed policy.
+        if request.method == "POST"
+            && query.0.is_empty()
+            && request.header("authorization").is_none()
+            && let Some(kind) = request.header("content-type")
+            && kind
+                .split(';')
+                .next()
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("multipart/form-data"))
+        {
+            let rest = path.strip_prefix(b"/").unwrap_or(&path);
+            let bucket = rest.strip_suffix(b"/").unwrap_or(rest);
+            if !bucket.is_empty() && !bucket.contains(&b'/') {
+                request.refuse_unsupported(false, &query)?;
+                let boundary = crate::form::boundary(kind).ok_or_else(crate::form::malformed)?;
+                let bucket = String::from_utf8_lossy(bucket);
+                return self.post_form(request, &bucket, boundary, body);
+            }
+        }
         let signed = Signed {
             method: &request.method,
             path: &path,

@@ -4,7 +4,7 @@ use super::*;
 use crate::store::{Tags, invalid_tag};
 
 /// `<Tagging><TagSet><Tag><Key/><Value/></Tag></TagSet></Tagging>`.
-fn parse(body: &[u8]) -> Result<Vec<(String, String)>> {
+pub(super) fn parse(body: &[u8]) -> Result<Vec<(String, String)>> {
     let body = std::str::from_utf8(body).map_err(|_| S3Error::malformed_xml())?;
     let document = roxmltree::Document::parse(body).map_err(|_| S3Error::malformed_xml())?;
     let root = document.root_element();

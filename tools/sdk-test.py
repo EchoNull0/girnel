@@ -673,6 +673,103 @@ def cors(server):
     return check
 
 
+def form_post(server, url, fields, content, filename="f.bin", origin=None):
+    """What a browser sends for a form with these fields and a file."""
+    boundary = "----girnel" + os.urandom(8).hex()
+    body = b""
+    for name, value in fields.items():
+        body += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n'
+                 % (boundary, name)).encode() + value.encode() + b"\r\n"
+    body += ('--%s\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\n'
+             "Content-Type: application/x-other\r\n\r\n" % (boundary, filename)).encode()
+    body += content + ("\r\n--%s\r\nContent-Disposition: form-data; name=\"submit\"\r\n"
+                       "\r\nUpload\r\n--%s--\r\n" % (boundary, boundary)).encode()
+    headers = {"Content-Type": "multipart/form-data; boundary=" + boundary}
+    if origin:
+        headers["Origin"] = origin
+    c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
+    c.request("POST", urllib.parse.urlsplit(url).path, body=body, headers=headers)
+    r = c.getresponse()
+    text = r.read()
+    c.close()
+    return r.status, {k.lower(): v for k, v in r.getheaders()}, text
+
+
+def forms(server):
+    """Uploads by an HTML form, as the SDK signs them."""
+    s3 = server.client(signature="s3v4")
+    s3.create_bucket(Bucket="forms")
+    def signed(key, fields=None, conditions=None, seconds=60):
+        return s3.generate_presigned_post("forms", key, Fields=fields, Conditions=conditions,
+                                          ExpiresIn=seconds)
+    def refused(status, code, p, content=b"x", **fields):
+        got, _, text = form_post(server, p["url"], {**p["fields"], **fields}, content)
+        assert got == status and ("<Code>%s</Code>" % code).encode() in text, (got, text)
+    def nothing():
+        assert "Contents" not in s3.list_objects_v2(Bucket="forms")
+
+    data = os.urandom(3 * 1024 * 1024) + b"\r\n--"
+    p = signed("up/${filename}", {"Content-Type": "image/png", "x-amz-meta-who": "me"},
+               [{"Content-Type": "image/png"}, {"x-amz-meta-who": "me"},
+                ["content-length-range", 1, len(data)]])
+    refused(400, "EntityTooLarge", p, data + b"x")
+    refused(400, "EntityTooSmall", p, b"")
+    refused(403, "AccessDenied", p, **{"Content-Type": "text/html"})
+    refused(403, "AccessDenied", p, **{"x-amz-meta-more": "1"})
+    refused(403, "AccessDenied", p, key="elsewhere")
+    refused(403, "SignatureDoesNotMatch", p, **{"x-amz-signature": "0" * 64})
+    refused(403, "AccessDenied", signed("k", seconds=-5))
+    refused(403, "AccessDenied", {"url": p["url"], "fields": {"key": "k"}})
+    refused(403, "AccessDenied", {"url": p["url"] + "x", "fields": p["fields"]})
+    nothing()
+    status, h, text = form_post(server, p["url"], p["fields"], data, "dir\\photo.png")
+    assert (status, text) == (204, b""), (status, text)
+    assert h["etag"] == '"%s"' % hashlib.md5(data).hexdigest()
+    g = s3.get_object(Bucket="forms", Key="up/photo.png")
+    assert g["Body"].read() == data
+    assert g["ContentType"] == "image/png" and g["Metadata"] == {"who": "me"}
+
+    p = signed("k", {"success_action_status": "201"}, [{"success_action_status": "201"}])
+    status, h, text = form_post(server, p["url"], p["fields"], b"made")
+    assert status == 201 and b"<Key>k</Key>" in text and b"<Bucket>forms</Bucket>" in text, text
+    to = "https://app.example/done?a=1"
+    p = signed("r", {"success_action_redirect": to}, [["starts-with", "$success_action_redirect", "https://app.example/"]])
+    status, h, _ = form_post(server, p["url"], p["fields"], b"sent")
+    assert status == 303 and h["location"].startswith(to + "&bucket=forms&key=r&etag=%22"), h
+    crc = base64.b64encode(zlib.crc32(b"summed").to_bytes(4, "big")).decode()
+    p = signed("c", {"x-amz-checksum-crc32": crc}, [{"x-amz-checksum-crc32": crc}])
+    refused(400, "BadDigest", p, b"other")
+    expect("404", s3.head_object, Bucket="forms", Key="c")
+    assert form_post(server, p["url"], p["fields"], b"summed")[0] == 204
+    tags = "<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>"
+    p = signed("t", {"tagging": tags}, [["eq", "$tagging", tags]])
+    assert form_post(server, p["url"], p["fields"], b"tagged")[0] == 204
+    assert s3.get_object_tagging(Bucket="forms", Key="t")["TagSet"] == [{"Key": "a", "Value": "b"}]
+
+    s3.put_bucket_cors(Bucket="forms", CORSConfiguration={"CORSRules": [
+        {"AllowedOrigins": ["*"], "AllowedMethods": ["POST"]}]})
+    p = signed("o")
+    status, h, _ = form_post(server, p["url"], p["fields"], b"x", origin="https://app.example")
+    assert (status, h["access-control-allow-origin"]) == (204, "*")
+
+    # A form cut off in the middle of its file stores nothing.
+    p = signed("cut")
+    body = b'--b\r\n'
+    for name, value in p["fields"].items():
+        body += ('Content-Disposition: form-data; name="%s"\r\n\r\n%s\r\n--b\r\n' % (name, value)).encode()
+    body += b'Content-Disposition: form-data; name="file"; filename="f"\r\n\r\nabc'
+    head = ("POST /forms HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\n"
+            "Content-Length: %d\r\n\r\n" % (len(body) + 100)).encode()
+    with socket.create_connection(("127.0.0.1", server.port)) as raw:
+        raw.sendall(head + body)
+    expect("404", s3.head_object, Bucket="forms", Key="cut")
+
+    listed = [o["Key"] for o in s3.list_objects_v2(Bucket="forms")["Contents"]]
+    assert listed == ["c", "k", "o", "r", "t", "up/photo.png"], listed
+    s3.delete_objects(Bucket="forms", Delete={"Objects": [{"Key": k} for k in listed]})
+    s3.delete_bucket(Bucket="forms")
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     data = tempfile.mkdtemp(prefix="girnel-sdk-")
@@ -744,6 +841,7 @@ def main():
         locked = object_lock(s3)
         tagged = tagging(s3, server)
         shared = cors(server)
+        forms(server)
 
         c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
         c.request("PUT", "/demo/anon", body=b"x")

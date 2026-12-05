@@ -2,6 +2,8 @@ pub mod auth;
 pub mod body;
 pub mod checksum;
 pub mod error;
+pub mod form;
+pub mod json;
 pub mod s3;
 pub mod server;
 pub mod store;

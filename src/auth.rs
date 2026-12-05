@@ -170,15 +170,10 @@ fn verify_presigned(req: &Signed, cred: &Credentials, now_seconds: i64) -> Resul
     check(req, cred, &claim, Some("X-Amz-Signature"))
 }
 
-/// Recomputes the signature; `unsigned` is a query parameter it does not cover.
-fn check(
-    req: &Signed,
-    cred: &Credentials,
-    claim: &Claim,
-    unsigned: Option<&str>,
-) -> Result<Context> {
-    // access-key/date/region/service/aws4_request
-    let mut fields = claim.credential.rsplitn(5, '/');
+/// The day and region of a credential, `access-key/date/region/s3/aws4_request`,
+/// that is ours and of the day of `date`.
+fn scope_of<'a>(credential: &'a str, cred: &Credentials, date: &str) -> Result<(&'a str, &'a str)> {
+    let mut fields = credential.rsplitn(5, '/');
     let (Some("aws4_request"), Some(service), Some(region), Some(day), Some(access_key)) = (
         fields.next(),
         fields.next(),
@@ -198,10 +193,67 @@ fn check(
             "Unknown access key",
         ));
     }
-    let date = claim.date;
     if !date.starts_with(day) || day.len() != 8 {
         return Err(bad_header("The scope date does not match the request date"));
     }
+    Ok((day, region))
+}
+
+fn signing_key(cred: &Credentials, day: &str, region: &str) -> [u8; 32] {
+    let mut key = hmac_sha256(
+        format!("AWS4{}", cred.secret_key).as_bytes(),
+        day.as_bytes(),
+    );
+    for part in [region, "s3", "aws4_request"] {
+        key = hmac_sha256(&key, part.as_bytes());
+    }
+    key
+}
+
+fn mismatch() -> S3Error {
+    S3Error::new(
+        403,
+        "SignatureDoesNotMatch",
+        "The request signature does not match",
+    )
+}
+
+/// The signature of a POST policy: over the policy as the form carries it, in
+/// base64. How long it holds is said by the policy itself.
+pub fn verify_policy(
+    cred: &Credentials,
+    policy: &str,
+    algorithm: &str,
+    credential: &str,
+    date: &str,
+    signature: &str,
+) -> Result<()> {
+    if algorithm != "AWS4-HMAC-SHA256" {
+        return Err(S3Error::invalid_argument(
+            "Only AWS4-HMAC-SHA256 is supported",
+        ));
+    }
+    if parse_amz_date(date).is_none() {
+        return Err(S3Error::invalid_argument("Malformed x-amz-date"));
+    }
+    let (day, region) = scope_of(credential, cred, date)?;
+    let key = signing_key(cred, day, region);
+    let expected = hex(&hmac_sha256(&key, policy.as_bytes()));
+    if !constant_time_eq(expected.as_bytes(), signature.as_bytes()) {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// Recomputes the signature; `unsigned` is a query parameter it does not cover.
+fn check(
+    req: &Signed,
+    cred: &Credentials,
+    claim: &Claim,
+    unsigned: Option<&str>,
+) -> Result<Context> {
+    let date = claim.date;
+    let (day, region) = scope_of(claim.credential, cred, date)?;
 
     let signed_headers = claim.signed_headers;
     let names: Vec<&str> = signed_headers.split(';').collect();
@@ -252,20 +304,10 @@ fn check(
         "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
         hex(&sha256(canonical.as_bytes()))
     );
-    let mut key = hmac_sha256(
-        format!("AWS4{}", cred.secret_key).as_bytes(),
-        day.as_bytes(),
-    );
-    for part in [region, "s3", "aws4_request"] {
-        key = hmac_sha256(&key, part.as_bytes());
-    }
+    let key = signing_key(cred, day, region);
     let expected = hex(&hmac_sha256(&key, to_sign.as_bytes()));
     if !constant_time_eq(expected.as_bytes(), claim.signature.as_bytes()) {
-        return Err(S3Error::new(
-            403,
-            "SignatureDoesNotMatch",
-            "The request signature does not match",
-        ));
+        return Err(mismatch());
     }
     Ok(Context {
         key,
@@ -285,6 +327,27 @@ pub(crate) mod tests {
             access_key: "AKIAIOSFODNN7EXAMPLE".into(),
             secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
         }
+    }
+
+    /// "Example: Browser-Based Upload using HTTP POST" from the same
+    /// documentation. Its policy has CRLF line ends.
+    #[test]
+    fn aws_documentation_post_policy() {
+        let policy = "eyAiZXhwaXJhdGlvbiI6ICIyMDE1LTEyLTMwVDEyOjAwOjAwLjAwMFoiLA0KICAiY29uZGl0aW9ucyI6IFsNCiAgICB7ImJ1Y2tldCI6ICJzaWd2NGV4YW1wbGVidWNrZXQifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRrZXkiLCAidXNlci91c2VyMS8iXSwNCiAgICB7ImFjbCI6ICJwdWJsaWMtcmVhZCJ9LA0KICAgIHsic3VjY2Vzc19hY3Rpb25fcmVkaXJlY3QiOiAiaHR0cDovL3NpZ3Y0ZXhhbXBsZWJ1Y2tldC5zMy5hbWF6b25hd3MuY29tL3N1Y2Nlc3NmdWxfdXBsb2FkLmh0bWwifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRDb250ZW50LVR5cGUiLCAiaW1hZ2UvIl0sDQogICAgeyJ4LWFtei1tZXRhLXV1aWQiOiAiMTQzNjUxMjM2NTEyNzQifSwNCiAgICB7IngtYW16LXNlcnZlci1zaWRlLWVuY3J5cHRpb24iOiAiQUVTMjU2In0sDQogICAgWyJzdGFydHMtd2l0aCIsICIkeC1hbXotbWV0YS10YWciLCAiIl0sDQoNCiAgICB7IngtYW16LWNyZWRlbnRpYWwiOiAiQUtJQUlPU0ZPRE5ON0VYQU1QTEUvMjAxNTEyMjkvdXMtZWFzdC0xL3MzL2F3czRfcmVxdWVzdCJ9LA0KICAgIHsieC1hbXotYWxnb3JpdGhtIjogIkFXUzQtSE1BQy1TSEEyNTYifSwNCiAgICB7IngtYW16LWRhdGUiOiAiMjAxNTEyMjlUMDAwMDAwWiIgfQ0KICBdDQp9";
+        let signature = "8afdbf4008c03f22c2cd3cdb72e4afbb1f6a588f3255ac628749a66d7f09699e";
+        let run = |policy: &str| {
+            verify_policy(
+                &example_credentials(),
+                policy,
+                "AWS4-HMAC-SHA256",
+                "AKIAIOSFODNN7EXAMPLE/20151229/us-east-1/s3/aws4_request",
+                "20151229T000000Z",
+                signature,
+            )
+            .map_err(|e| e.code)
+        };
+        assert_eq!(run(policy), Ok(()));
+        assert_eq!(run(&policy[4..]), Err("SignatureDoesNotMatch"));
     }
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
