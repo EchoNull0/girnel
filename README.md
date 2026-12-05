@@ -147,6 +147,7 @@ test found this.
     cargo test                                  # includes AWS's documented signature examples
     python3 tools/sdk-test.py target/release/girnel      # needs boto3; all checksums with boto3[crt]
     python3 tools/crash-test.py target/release/girnel    # kills a busy server 30 times; needs boto3
+    python3 tools/fuzz-test.py target/release/girnel     # 20000 damaged requests; no panic, no 5xx but 501
     python3 tools/full-disk-test.py target/release/girnel  # writes that fail for lack of room; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
 
