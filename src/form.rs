@@ -3,6 +3,7 @@
 
 use crate::error::{Result, S3Error};
 use std::io::{self, BufRead, Read};
+use std::time::Instant;
 
 /// How much is taken from the source at a time.
 const CHUNK: usize = 128 * 1024;
@@ -51,12 +52,20 @@ pub struct Form<R> {
     ready: usize,
     /// A delimiter follows the ready bytes.
     found: bool,
+    /// Until when more is taken from the source, while the sender is unknown.
+    deadline: Option<Instant>,
 }
 
 impl<R: BufRead> Form<R> {
     /// Reads up to the first part. `budget` is what is left for everything
-    /// held in memory.
-    pub fn new(source: R, boundary: &str, budget: &mut usize) -> Result<Form<R>> {
+    /// held in memory, and `deadline` when the reading has to be over, unless
+    /// it is lifted by `take_time`.
+    pub fn new(
+        source: R,
+        boundary: &str,
+        budget: &mut usize,
+        deadline: Option<Instant>,
+    ) -> Result<Form<R>> {
         let mut form = Form {
             source,
             delimiter: format!("\r\n--{boundary}").into_bytes(),
@@ -65,11 +74,17 @@ impl<R: BufRead> Form<R> {
             start: 0,
             ready: 0,
             found: false,
+            deadline,
         };
         if !form.value(budget)?.is_empty() {
             return Err(malformed());
         }
         Ok(form)
+    }
+
+    /// Lets the rest arrive in its own time.
+    pub fn take_time(&mut self) {
+        self.deadline = None;
     }
 
     fn unread(&self) -> &[u8] {
@@ -80,6 +95,12 @@ impl<R: BufRead> Form<R> {
     fn more(&mut self) -> io::Result<()> {
         self.buffer.drain(..self.start);
         self.start = 0;
+        // A single wait is bounded by the source; this bounds their sum.
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(
+                S3Error::new(400, "RequestTimeout", "The form took too long to arrive").into(),
+            );
+        }
         let data = self.source.fill_buf()?;
         if data.is_empty() {
             return Err(S3Error::incomplete_body().into());
@@ -349,7 +370,7 @@ mod tests {
     fn read(body: &[u8], step: usize, min: u64, max: u64) -> Result<Vec<u8>> {
         let mut budget = 4096;
         let source = BufReader::with_capacity(step, body);
-        let mut form = Form::new(source, "XyZ", &mut budget)?;
+        let mut form = Form::new(source, "XyZ", &mut budget, None)?;
         let head = form.next(&mut budget)?.unwrap();
         assert_eq!((head.name.as_str(), head.filename), ("key", None));
         assert_eq!(form.value(&mut budget)?, b"a/b");
@@ -388,7 +409,7 @@ mod tests {
         for cut in 0..whole.len() - 2 {
             let mut budget = 4096;
             let attempt = (|| -> Result<()> {
-                let mut form = Form::new(&whole[..cut], "XyZ", &mut budget)?;
+                let mut form = Form::new(&whole[..cut], "XyZ", &mut budget, None)?;
                 form.next(&mut budget)?;
                 form.value(&mut budget)?;
                 form.next(&mut budget)?;
@@ -404,14 +425,14 @@ mod tests {
         let mut long = b"--XyZ\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\n".to_vec();
         long.extend(vec![b'a'; 10_000]);
         let mut budget = 1000;
-        let mut form = Form::new(&long[..], "XyZ", &mut budget).unwrap();
+        let mut form = Form::new(&long[..], "XyZ", &mut budget, None).unwrap();
         form.next(&mut budget).unwrap();
         let e = form.value(&mut budget).unwrap_err();
         assert_eq!(e.code, "MaxPostPreDataLengthExceeded");
         let mut header = b"--XyZ\r\n".to_vec();
         header.extend(vec![b'a'; 10_000]);
         let mut budget = 1000;
-        let mut form = Form::new(&header[..], "XyZ", &mut budget).unwrap();
+        let mut form = Form::new(&header[..], "XyZ", &mut budget, None).unwrap();
         assert!(form.next(&mut budget).is_err());
     }
 
@@ -422,5 +443,27 @@ mod tests {
         assert_eq!(of("multipart/form-data; Boundary=\"a b\""), Some("a b"));
         assert_eq!(of("multipart/form-data"), None);
         assert_eq!(of("multipart/form-data; boundary="), None);
+    }
+
+    #[test]
+    fn a_form_that_is_late_is_refused() {
+        let all = body(b"content");
+        let late = Some(Instant::now());
+        let mut budget = 4096;
+        let source = BufReader::with_capacity(1, &all[..]);
+        let error = Form::new(source, "XyZ", &mut budget, late).err().unwrap();
+        assert_eq!(error.code, "RequestTimeout");
+
+        // Once the time is lifted, the rest is read.
+        let soon = Some(Instant::now() + std::time::Duration::from_secs(60));
+        let source = BufReader::with_capacity(1, &all[..]);
+        let mut form = Form::new(source, "XyZ", &mut budget, soon).unwrap();
+        form.deadline = late;
+        assert!(form.next(&mut budget).is_err());
+        let source = BufReader::with_capacity(1, &all[..]);
+        let mut form = Form::new(source, "XyZ", &mut budget, soon).unwrap();
+        form.deadline = late;
+        form.take_time();
+        assert!(form.next(&mut budget).unwrap().is_some());
     }
 }

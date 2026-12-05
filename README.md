@@ -118,6 +118,10 @@ Known limits:
 - Completing a multipart upload writes the whole object again, so it needs the
   free space twice for a moment, and a very large one may outlast a client's
   timeout.
+- At most 256 connections are served at once. Headers, and the fields of a form
+  before its signature is checked, have 30 seconds to arrive; a request body may
+  not pause for more than 60 seconds, nor an answer go untaken for more than 5
+  minutes. Nothing else limits what one client can take up.
 - Unfinished multipart uploads and old versions stay until they are deleted,
   unless a lifecycle rule says otherwise.
 - The on-disk format may still change without a migration.

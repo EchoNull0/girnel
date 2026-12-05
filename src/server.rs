@@ -14,14 +14,97 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
+use tokio::time::Sleep;
 
 const MAX_CONNECTIONS: usize = 256;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an answer may wait for the client to take any of it. Generous,
+/// because a slow reader frees the send buffer only now and then.
+const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const READ_CHUNK: usize = 128 * 1024;
+
+/// A connection that fails when writing to it makes no progress for too long,
+/// so that a client that stops reading does not keep its place for ever.
+struct Impatient<S> {
+    stream: S,
+    patience: Duration,
+    /// Runs while a write is waiting.
+    waiting: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> Impatient<S> {
+    fn new(stream: S, patience: Duration) -> Self {
+        Impatient {
+            stream,
+            patience,
+            waiting: None,
+        }
+    }
+
+    fn limit<T>(&mut self, cx: &mut Context<'_>, done: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if done.is_ready() {
+            self.waiting = None;
+            return done;
+        }
+        let patience = self.patience;
+        let waiting = self
+            .waiting
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(patience)));
+        waiting
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Impatient<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Impatient<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let done = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.limit(cx, done)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let done = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.limit(cx, done)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let done = Pin::new(&mut self.stream).poll_flush(cx);
+        self.limit(cx, done)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let done = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.limit(cx, done)
+    }
+}
 
 struct BodyReader {
     body: Incoming,
@@ -198,9 +281,45 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
             let _ = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), handler)
+                .serve_connection(
+                    TokioIo::new(Impatient::new(stream, WRITE_IDLE_TIMEOUT)),
+                    handler,
+                )
                 .await;
             drop(slot);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn writing_gives_up_on_a_reader_that_stops() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let patience = Duration::from_millis(200);
+            let (near, mut far) = tokio::io::duplex(16);
+            let mut near = Impatient::new(near, patience);
+            // A reader that is slow, but never for as long as the patience,
+            // takes all of it, though that lasts longer.
+            let reader = tokio::spawn(async move {
+                let mut piece = [0; 16];
+                for _ in 0..10 {
+                    tokio::time::sleep(patience / 5).await;
+                    far.read_exact(&mut piece).await.unwrap();
+                }
+                far
+            });
+            near.write_all(&[1; 160]).await.unwrap();
+            let _far = reader.await.unwrap();
+            let error = near.write_all(&[2; 160]).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         });
     }
 }

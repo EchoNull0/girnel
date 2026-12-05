@@ -8,8 +8,11 @@ use crate::form::Form;
 use crate::json::{self, Json};
 use crate::store::Tags;
 use crate::util::parse_iso8601;
+use std::time::{Duration, Instant};
 
 /// For everything of a form before its file, as Amazon S3 limits it.
+/// How long the fields before the file may take to arrive.
+const MAX_FIELD_TIME: Duration = Duration::from_secs(30);
 const MAX_FIELDS: usize = 20 * 1024;
 
 /// The fields of a form, their names in lower case.
@@ -287,7 +290,9 @@ impl Service {
         body: R,
     ) -> Result<Response> {
         let mut budget = MAX_FIELDS;
-        let mut form = Form::new(body, boundary, &mut budget)?;
+        // Until the signature is checked, anyone may be sending this.
+        let deadline = Some(Instant::now() + MAX_FIELD_TIME);
+        let mut form = Form::new(body, boundary, &mut budget, deadline)?;
         let mut fields = Fields(Vec::new());
         let filename = loop {
             let Some(head) = form.next(&mut budget)? else {
@@ -325,6 +330,7 @@ impl Service {
             fields.require("x-amz-date")?,
             fields.require("x-amz-signature")?,
         )?;
+        form.take_time();
         let document = base64_decode(encoded)
             .and_then(|d| String::from_utf8(d).ok())
             .ok_or_else(|| bad_policy("The policy is not base64 of UTF-8"))?;
