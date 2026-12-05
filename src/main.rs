@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 
 const USAGE: &str = "usage: girnel serve DIR [--listen ADDRESS:PORT] [--test-lifecycle-day SECONDS]
                     [--test-fail-flush N]
@@ -16,6 +18,9 @@ const USAGE: &str = "usage: girnel serve DIR [--listen ADDRESS:PORT] [--test-lif
 Serves the S3 API for the data directory DIR (default address 127.0.0.1:9000).
 Credentials come from GIRNEL_ACCESS_KEY and GIRNEL_SECRET_KEY; without them they
 are generated once and kept in DIR/credentials.
+
+SIGTERM or SIGINT stops the server: requests in progress get 30 seconds to
+finish, and a second signal ends it at once.
 
 Lifecycle rules are applied every hour, the first time a minute after start.
 --test-lifecycle-day makes a day of the rules last that many seconds, so that
@@ -117,11 +122,35 @@ fn run(
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(&listen).await?;
+        let stop = signals()?;
         eprintln!("girnel: listening on http://{}", listener.local_addr()?);
-        girnel::server::serve(listener, service).await
-    })
+        girnel::server::serve(listener, service, stop).await
+    });
+    // Not waiting for requests that did not finish in time: ending the process
+    // in the middle of them is what the store is built to survive.
+    runtime.shutdown_background();
+    result
+}
+
+/// Passes on each SIGTERM and SIGINT.
+fn signals() -> io::Result<mpsc::Receiver<()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (send, receive) = mpsc::channel(2);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            if send.send(()).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(receive)
 }
 
 fn scrub(dir: &Path, live: bool) -> ExitCode {

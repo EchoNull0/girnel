@@ -7,7 +7,8 @@ use crate::store::Data;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{CONNECTION, HeaderName, HeaderValue};
-use hyper::service::service_fn;
+use hyper::server::conn::http1::Connection;
+use hyper::service::{HttpService, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::io::{self, BufRead, Read};
 use std::pin::Pin;
@@ -16,9 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{Instant, Sleep};
 
 const MAX_CONNECTIONS: usize = 256;
@@ -39,6 +40,8 @@ const READ_CHUNK: usize = 128 * 1024;
 /// How long a connection with nothing in progress is left alone, when all places
 /// are taken and another client waits for one.
 const IDLE_GRACE: Duration = Duration::from_secs(5);
+/// How long requests in progress may take to finish once asked to stop.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a connection is doing, to tell which one can be closed to make room.
 struct Activity {
@@ -121,9 +124,17 @@ fn make_room(connections: &[Weak<Activity>]) {
     }
 }
 
-/// Serves a connection until it ends, or until it is asked to close and has
-/// nothing in progress.
-async fn unless_closed(connection: impl Future, activity: &Activity) {
+/// Serves a connection until it ends, until it is asked to make room and has
+/// nothing in progress, or, once the server is stopping, until what it has in
+/// progress is done.
+async fn serve_one<S>(
+    connection: Connection<TokioIo<Impatient<TcpStream>>, S>,
+    activity: &Activity,
+    mut stopping: watch::Receiver<bool>,
+) where
+    S: HttpService<Incoming, ResBody = Outgoing>,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     tokio::pin!(connection);
     loop {
         tokio::select! {
@@ -134,7 +145,13 @@ async fn unless_closed(connection: impl Future, activity: &Activity) {
                     return;
                 }
             }
+            _ = stopping.wait_for(|s| *s) => break,
         }
+    }
+    if activity.idle_since().is_none() {
+        // No further request is taken after the one in progress.
+        connection.as_mut().graceful_shutdown();
+        let _ = connection.await;
     }
 }
 
@@ -483,7 +500,14 @@ fn connections(files: u64) -> usize {
     usize::try_from(fit).map_or(MAX_CONNECTIONS, |n| n.clamp(1, MAX_CONNECTIONS))
 }
 
-pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<()> {
+/// Serves until something arrives on `stop`. Then no more connections are
+/// taken, those with nothing in progress are closed, and the rest get
+/// `STOP_TIMEOUT` to finish, or until something else arrives.
+pub async fn serve(
+    listener: TcpListener,
+    service: Arc<Service>,
+    mut stop: mpsc::Receiver<()>,
+) -> io::Result<()> {
     let files = open_files(OTHER_FILES + FILES_PER_CONNECTION * MAX_CONNECTIONS as u64)?;
     let most = connections(files);
     if most < MAX_CONNECTIONS {
@@ -492,6 +516,37 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
         );
     }
     let slots = Arc::new(Semaphore::new(most));
+    let (stopping, watching) = watch::channel(false);
+    tokio::select! {
+        failed = accept(listener, service, slots.clone(), watching) => return failed,
+        _ = stop.recv() => {}
+    }
+    // The listener went with `accept`: new clients are refused from here on.
+    eprintln!(
+        "girnel: stopping; requests in progress have {} seconds to finish (signal again to stop now)",
+        STOP_TIMEOUT.as_secs()
+    );
+    let _ = stopping.send(true);
+    // Every place is free once no connection and no request is left.
+    let all = u32::try_from(most).map_err(io::Error::other)?;
+    tokio::select! {
+        done = slots.acquire_many(all) => {
+            let _all = done.map_err(io::Error::other)?;
+        }
+        () = tokio::time::sleep(STOP_TIMEOUT) => {
+            eprintln!("girnel: stopping with requests still in progress");
+        }
+        _ = stop.recv() => eprintln!("girnel: stopping now"),
+    }
+    Ok(())
+}
+
+async fn accept(
+    listener: TcpListener,
+    service: Arc<Service>,
+    slots: Arc<Semaphore>,
+    stopping: watch::Receiver<bool>,
+) -> io::Result<()> {
     let mut open: Vec<Weak<Activity>> = Vec::new();
     loop {
         let stream = match listener.accept().await {
@@ -522,6 +577,7 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
         let activity = Arc::new(Activity::new());
         open.retain(|c| c.strong_count() > 0);
         open.push(Arc::downgrade(&activity));
+        let stopping = stopping.clone();
         tokio::spawn(async move {
             let held = slot.clone();
             let this = activity.clone();
@@ -543,7 +599,7 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
                 .header_read_timeout(HEADER_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), handler);
             // Errors here are clients going away or speaking nonsense.
-            unless_closed(connection, &activity).await;
+            serve_one(connection, &activity, stopping).await;
             drop(slot);
         });
     }

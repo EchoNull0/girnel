@@ -128,6 +128,11 @@ Known limits:
 - Completing a multipart upload writes the whole object again, so it needs the
   free space twice for a moment, and a very large one may outlast a client's
   timeout.
+- SIGTERM or SIGINT stops the server. New connections are refused, those with no
+  request in progress are closed, and the rest have 30 seconds to finish; a
+  second signal ends it at once. Anything allowing less than that before killing
+  (10 seconds is the default of `docker stop`) cuts them off, which the store
+  survives like any other kill.
 - At most 256 connections are served at once, which takes a limit of 1088 open
   files. The server raises its own limit that far if the hard limit allows, and
   otherwise serves fewer connections and says so. When all are taken and another
@@ -177,6 +182,7 @@ test found this.
     python3 tools/browser-test.py target/release/girnel  # a page in Chromium, Firefox, WebKit; needs boto3, playwright
     python3 tools/fuzz-test.py target/release/girnel     # 20000 damaged requests; no panic, no 5xx but 501
     python3 tools/full-disk-test.py target/release/girnel  # writes that fail for lack of room; needs boto3
+    python3 tools/shutdown-test.py target/release/girnel  # stops a busy server by signal; needs boto3
     python3 tools/soak-test.py target/release/girnel 30  # minutes of mixed work; memory, open files, leftovers; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
 
