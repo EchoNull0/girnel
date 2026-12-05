@@ -28,6 +28,14 @@ impl Versioning {
         }
     }
 
+    /// Writes the state file of a bucket directory being made.
+    pub(super) fn write(dir: &Path, state: Versioning) -> io::Result<()> {
+        match state.name() {
+            Some(name) => write_synced(&dir.join(VERSIONING), name.as_bytes()),
+            None => Ok(()),
+        }
+    }
+
     /// The state kept in the bucket directory `dir`.
     pub(super) fn read(dir: &Path) -> io::Result<Versioning> {
         match fs::read_to_string(dir.join(VERSIONING)) {
@@ -58,6 +66,7 @@ pub struct Version {
     /// A delete marker: it holds no data and hides the versions before it.
     pub marker: bool,
     pub entry: Entry,
+    pub lock: ObjectLock,
 }
 
 impl Version {
@@ -92,6 +101,7 @@ impl Version {
             null: true,
             marker: false,
             entry: Entry::from(meta),
+            lock: ObjectLock::of(meta)?,
         };
         if !rest.is_empty() {
             let mut fields = rest.strip_prefix('.')?.split('.');
@@ -152,6 +162,12 @@ impl Versions {
         self.0.insert(at, version);
     }
 
+    pub(super) fn set_lock(&mut self, order: Order, lock: ObjectLock) {
+        if let Some(v) = self.0.iter_mut().find(|v| v.order == order) {
+            v.lock = lock;
+        }
+    }
+
     pub(super) fn remove(&mut self, order: Order) {
         self.0.retain(|v| v.order != order);
     }
@@ -160,7 +176,38 @@ impl Versions {
     pub(super) fn replaced(&self) -> Vec<Version> {
         let mut nulls: Vec<Version> = self.0.iter().filter(|v| v.null).cloned().collect();
         nulls.pop();
+        // Nothing replaces a locked version.
+        nulls.retain(|v| v.lock.is_empty());
         nulls
+    }
+}
+
+/// The version that a read of `id`, or without one of the object, arrives at.
+pub(super) fn readable<'a>(
+    versions: Option<&'a Versions>,
+    id: Option<&str>,
+) -> Result<&'a Version> {
+    match id {
+        None => {
+            let latest = versions
+                .and_then(Versions::latest)
+                .ok_or_else(S3Error::no_such_key)?;
+            if latest.marker {
+                return Err(at_marker(S3Error::no_such_key(), latest));
+            }
+            Ok(latest)
+        }
+        Some(id) => {
+            let named = versions
+                .and_then(|v| v.find(id))
+                .ok_or_else(no_such_version)?;
+            if named.marker {
+                let error = S3Error::new(405, "MethodNotAllowed", "A delete marker cannot be read");
+                return Err(at_marker(error, named)
+                    .header("last-modified", http_date(named.entry.modified)));
+            }
+            Ok(named)
+        }
     }
 }
 
@@ -308,6 +355,13 @@ impl Store {
         let b = buckets
             .get_mut(bucket)
             .ok_or_else(S3Error::no_such_bucket)?;
+        if b.lock.is_some() && state != Versioning::Enabled {
+            return Err(S3Error::new(
+                409,
+                "InvalidBucketState",
+                "A bucket with object lock cannot suspend versioning",
+            ));
+        }
         fs::rename(&staged.0, dir.join(VERSIONING))?;
         // Flushed before any change can be made under the new state.
         sync_dir(&dir)?;
@@ -331,6 +385,8 @@ impl Store {
             null: true,
             marker,
             entry: Entry::from(meta),
+            lock: ObjectLock::of(meta)
+                .ok_or_else(|| S3Error::internal("unreadable object lock"))?,
         };
         if b.versioning != Versioning::Never {
             let mut random = [0u8; 8];
@@ -378,30 +434,7 @@ impl Store {
         let (mut file, version) = {
             let buckets = self.lock();
             let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
-            let versions = b.objects.get(key);
-            let version = match id {
-                None => {
-                    let latest = versions
-                        .and_then(Versions::latest)
-                        .ok_or_else(S3Error::no_such_key)?;
-                    if latest.marker {
-                        return Err(at_marker(S3Error::no_such_key(), latest));
-                    }
-                    latest
-                }
-                Some(id) => {
-                    let named = versions
-                        .and_then(|v| v.find(id))
-                        .ok_or_else(no_such_version)?;
-                    if named.marker {
-                        let error =
-                            S3Error::new(405, "MethodNotAllowed", "A delete marker cannot be read");
-                        return Err(at_marker(error, named)
-                            .header("last-modified", http_date(named.entry.modified)));
-                    }
-                    named
-                }
-            };
+            let version = readable(b.objects.get(key), id)?;
             let path = self
                 .bucket_dir(bucket)
                 .join("objects")
@@ -420,17 +453,21 @@ impl Store {
     /// Deletes the version `id`, or without one the object: for good if the
     /// bucket was never versioned, else by putting a delete marker over it.
     ///
-    /// Deleting what does not exist succeeds, as in S3, whatever the
-    /// precondition: there is nothing it could protect.
+    /// Removing a version for good is refused while object lock protects it;
+    /// `bypass` lifts a governance retention. Deleting what does not exist
+    /// succeeds, as in S3, whatever the precondition: there is nothing it
+    /// could protect.
     pub fn delete(
         &self,
         bucket: &str,
         key: &str,
         id: Option<&str>,
+        bypass: bool,
         precondition: &Precondition,
     ) -> Result<Deleted> {
         let objects = self.bucket_dir(bucket).join("objects");
         let mut marker: Option<(Staged, Meta)> = None;
+        let mut removed = None;
         let done = loop {
             let mut buckets = self.lock();
             let b = buckets
@@ -465,7 +502,12 @@ impl Store {
             };
             if let Some(version) = named.cloned() {
                 precondition.check(Some(&version.entry))?;
-                fs::remove_file(objects.join(version.file_name(key)))?;
+                version.lock.allows_removal(bypass, now_ms())?;
+                let name = version.file_name(key);
+                fs::remove_file(objects.join(&name))?;
+                if b.lock.is_some() {
+                    removed = Some(name);
+                }
                 done.marker = version.marker;
                 if let Some(versions) = b.objects.get_mut(key) {
                     versions.remove(version.order);
@@ -479,6 +521,13 @@ impl Store {
         // Flushed even when there was nothing to remove: another request may
         // have removed it and not flushed yet.
         sync_if_present(&objects)?;
+        // The record goes only once its version is gone for good. One left
+        // behind does no harm: no version will have that name again.
+        if let Some(name) = removed
+            && let Err(e) = lock::forget(&self.bucket_dir(bucket), &name)
+        {
+            eprintln!("girnel: cannot remove the lock record of {name}: {e}");
+        }
         Ok(done)
     }
 
@@ -578,13 +627,22 @@ mod tests {
 
     fn put(s: &Store, key: &str, data: &[u8]) -> Version {
         let mut p = Payload::new(data, Mode::Plain(None), Expect::default());
-        s.put("bkt", key, Vec::new(), &Precondition::default(), &mut p)
-            .unwrap()
-            .2
+        let free = ObjectLock::default();
+        s.put(
+            "bkt",
+            key,
+            Vec::new(),
+            free,
+            &Precondition::default(),
+            &mut p,
+        )
+        .unwrap()
+        .2
     }
 
     fn delete(s: &Store, key: &str, id: Option<&str>) -> Deleted {
-        s.delete("bkt", key, id, &Precondition::default()).unwrap()
+        s.delete("bkt", key, id, false, &Precondition::default())
+            .unwrap()
     }
 
     fn read(s: &Store, key: &str, id: Option<&str>) -> std::result::Result<Vec<u8>, &'static str> {

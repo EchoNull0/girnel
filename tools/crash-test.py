@@ -5,7 +5,8 @@ usage: crash-test.py PATH-TO-GIRNEL [ROUNDS [SEED]]      (needs boto3)
 
 Writers put, delete, copy and join multipart uploads, each on its own keys, and
 the server is killed at a random moment. The bucket starts unversioned, is then
-versioned and later suspended. After the restart every answered change must be
+versioned and later suspended. One more writer places and lifts legal holds in
+a bucket with object lock and tries to delete what is held. After the restart every answered change must be
 there, including every version that was given an id; the one change each writer had in flight must have happened
 completely or not at all; and a scrub must find nothing damaged.
 
@@ -164,6 +165,67 @@ class Writer:
         return happened
 
 
+class Holder:
+    """Locks, unlocks and deletes versions in a bucket with object lock."""
+
+    def __init__(self, seed):
+        self.random = random.Random(seed * 1000 + 999)
+        self.held = {}          # (key, version id) -> held, as last answered
+        self.pending = None     # (key and id, True, False or None for deletion)
+        self.counts = {"locked": 0, "refused": 0}
+        self.error = None
+
+    def step(self, s3):
+        r = self.random
+        if len(self.held) < 4 or r.random() < 0.2:
+            on = r.random() < 0.5
+            key = "k%d" % r.randrange(4)
+            # An unanswered put leaves a version nobody has the id of.
+            got = s3.put_object(Bucket="vault", Key=key, Body=b"v",
+                                ObjectLockLegalHoldStatus="ON" if on else "OFF")
+            self.held[key, got["VersionId"]] = on
+            return
+        which = r.choice(sorted(self.held))
+        args = {"Bucket": "vault", "Key": which[0], "VersionId": which[1]}
+        if r.random() < 0.5:
+            on = not self.held[which]
+            self.pending = (which, on)
+            s3.put_object_legal_hold(LegalHold={"Status": "ON" if on else "OFF"}, **args)
+            self.held[which] = on
+            self.counts["locked"] += 1
+        elif self.held[which]:
+            try:
+                s3.delete_object(**args)
+            except ClientError as e:
+                assert e.response["Error"]["Code"] == "AccessDenied", e
+                self.counts["refused"] += 1
+            else:
+                raise AssertionError("deleted a held version")
+        else:
+            self.pending = (which, None)
+            s3.delete_object(**args)
+            del self.held[which]
+        self.pending = None
+
+    run = Writer.run
+
+    def check(self, s3):
+        stored = set()
+        for page in s3.get_paginator("list_object_versions").paginate(Bucket="vault"):
+            stored.update((v["Key"], v["VersionId"]) for v in page.get("Versions", []))
+        for which, on in list(self.held.items()):
+            pending = self.pending[1] if self.pending and self.pending[0] == which else on
+            if which not in stored:
+                assert self.pending == (which, None), "lost the version %r" % (which,)
+                del self.held[which]
+                continue
+            got = s3.get_object_legal_hold(Bucket="vault", Key=which[0], VersionId=which[1])
+            got = got["LegalHold"]["Status"] == "ON"
+            assert got == on or got == pending, "lost an answered hold on %r" % (which,)
+            self.held[which] = got
+        self.pending = None
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 30
@@ -177,6 +239,8 @@ def main():
     server = Server(binary, data)
     try:
         server.client().create_bucket(Bucket="crash")
+        server.client().create_bucket(Bucket="vault", ObjectLockEnabledForBucket=True)
+        holder = Holder(seed)
         for round_number in range(rounds):
             state = {rounds // 4: "Enabled", rounds * 3 // 4: "Suspended"}.get(round_number)
             if state:
@@ -184,6 +248,7 @@ def main():
                     Bucket="crash", VersioningConfiguration={"Status": state})
             stop = threading.Event()
             threads = [threading.Thread(target=w.run, args=(server.client(), stop)) for w in writers]
+            threads.append(threading.Thread(target=holder.run, args=(server.client(), stop)))
             for t in threads:
                 t.start()
             time.sleep(timing.uniform(0.05, 2.0))
@@ -191,7 +256,7 @@ def main():
             log = server.stop()
             for t in threads:
                 t.join()
-            for w in writers:
+            for w in writers + [holder]:
                 assert w.error is None, "request failed while the server ran: %r" % w.error
             assert "damaged" not in log and "skipping" not in log and "I/O error" not in log, log
 
@@ -213,6 +278,7 @@ def main():
                 happened = w.check(s3, stored)
                 if happened is not None:
                     outcomes[happened] += 1
+            holder.check(s3)
             for u in s3.list_multipart_uploads(Bucket="crash").get("Uploads", []):
                 s3.abort_multipart_upload(Bucket="crash", Key=u["Key"], UploadId=u["UploadId"])
                 leftover += 1
@@ -224,6 +290,8 @@ def main():
         print("in flight at a kill: %d had happened, %d had not; %d uploads left over"
               % (outcomes[True], outcomes[False], leftover))
         print("versions with ids kept: %d" % sum(len(w.versions) for w in writers))
+        print("holds changed: %(locked)d, deletions of held versions refused: %(refused)d"
+              % holder.counts)
         print("crash test: ok, %d rounds" % rounds)
     finally:
         server.stop()

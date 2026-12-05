@@ -156,6 +156,10 @@ impl Service {
         allowed.extend(OVERRIDES);
         query.only(&allowed)?;
         let (meta, file, version) = self.store.get(bucket, key, query.get("versionId")?)?;
+        let lock = match self.store.lock_config(bucket)? {
+            None => None,
+            Some(_) => Some(self.store.object_lock(bucket, key, version.as_deref())?.0),
+        };
         match evaluate(|n| request.header(n), &meta.etag(), meta.modified) {
             Condition::Holds => {}
             Condition::NotModified => {
@@ -203,6 +207,9 @@ impl Service {
             .header("accept-ranges", "bytes")
             .header("content-length", length.to_string())
             .version(version);
+        if let Some(lock) = lock {
+            r = super::lock::describe_lock(r, lock);
+        }
         if range.is_some() {
             r = r.header(
                 "content-range",
@@ -274,6 +281,10 @@ impl Service {
         };
         let (root, etag, modified, checksum, version, source_version) = match part {
             Some((id, number)) => {
+                // A part has no lock of its own.
+                if !super::lock::asked(request)?.is_empty() {
+                    return Err(S3Error::invalid_argument("A part cannot be locked"));
+                }
                 let range = range
                     .map(|h| {
                         // Unlike Range, this must be exactly `bytes=a-b`.
@@ -322,6 +333,7 @@ impl Service {
                         (bucket, key),
                         headers,
                         request.checksum_algorithm()?,
+                        super::lock::asked(request)?,
                         &request.precondition(),
                         check,
                     )

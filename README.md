@@ -35,12 +35,17 @@ TLS proxy in front.
   object versions).
 - Versioning: enable and suspend, delete markers, reading, copying and deleting
   single versions, the `null` version.
+- Object lock: buckets with it from creation or enabled later, default
+  retention, retention in governance or compliance mode, legal holds, set on
+  upload or afterwards. A governance retention is lifted by any request that
+  sends `x-amz-bypass-governance-retention`, as the one account may do
+  everything; a compliance retention and a legal hold are not.
 - Reading a whole object checks it against its SHA-256. Damaged data is never
   delivered as a complete answer: objects up to 1 MiB give an error, larger ones
   are cut off before the end.
 - `girnel scrub ./data` reads and checks every stored byte, changing nothing.
 
-Not yet: MFA delete, object lock, lifecycle, ACLs, policies, tagging,
+Not yet: MFA delete, lifecycle, ACLs, policies, tagging,
 encryption, CORS, browser form uploads, Signature Version 2, conditions on size
 or modification time of a deletion. A request that asks for one of these gets
 `501 NotImplemented` rather than being half obeyed.
@@ -57,6 +62,9 @@ Known limits:
 - Reads of a range or a single part are not checked, and neither is a copy of a
   range into a part. The AWS SDKs download large objects in ranges. A scrub
   finds such damage.
+- Object lock holds against requests to the server. Whoever can write to the
+  data directory can remove anything, and retention is judged by the clock of
+  the machine. A year of default retention is 365 days.
 - A scrub needs the server stopped, and nothing repairs what it finds.
 - Completing a multipart upload writes the whole object again, so it needs the
   free space twice for a moment, and a very large one may outlast a client's
@@ -87,7 +95,7 @@ test found this.
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
 of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
 the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
-`test_s3.py`, 269 pass today; the names are in `tools/s3tests-passing.txt`, and
+`test_s3.py`, 308 pass today; the names are in `tools/s3tests-passing.txt`, and
 losing one of them is an error. Most of the rest exercise features listed above
 as missing.
 

@@ -3,6 +3,7 @@
 //! Anything a request asks for that is not implemented is answered with
 //! `NotImplemented`; silently ignoring it could lose data or weaken a guarantee.
 
+mod lock;
 mod multipart;
 mod transfer;
 mod versions;
@@ -143,6 +144,10 @@ impl Request {
 
     /// Refuses headers that ask for something this operation would not do.
     fn refuse_unsupported(&self, object: bool, query: &Query) -> Result<()> {
+        // Changing a retention or hold writes no object and takes no condition.
+        let of_lock = query.has("retention") || query.has("legal-hold");
+        let bucket_creation = !object && self.method == "PUT" && query.0.is_empty();
+        let object = object && !of_lock;
         let method = self.method.as_str();
         let upload = query.has("uploadId");
         let read = object && matches!(method, "GET" | "HEAD") && !upload;
@@ -150,6 +155,9 @@ impl Request {
         // Conditions on changes: of a whole object only.
         let creates = object && ((method == "PUT" && !upload) || (method == "POST" && upload));
         let deletes = object && method == "DELETE" && !upload;
+        // A new object, whose lock the request may name.
+        let locks =
+            object && ((method == "PUT" && !upload) || (method == "POST" && query.has("uploads")));
         for (name, value) in &self.headers {
             let unsupported = match name.as_str() {
                 "range" => !read,
@@ -169,7 +177,10 @@ impl Request {
                 | "x-amz-write-offset-bytes" => true,
                 "x-amz-acl" => value != "private",
                 "x-amz-storage-class" => value != "STANDARD",
-                "x-amz-bucket-object-lock-enabled" => !value.eq_ignore_ascii_case("false"),
+                "x-amz-bucket-object-lock-enabled" => {
+                    !(value.eq_ignore_ascii_case("false") || bucket_creation)
+                }
+                n if lock::HEADERS.contains(&n) => !locks,
                 "x-amz-trailer" => Algorithm::from_header(value).is_none(),
                 "x-amz-checksum-mode" | "x-amz-checksum-algorithm" | "x-amz-checksum-type" => false,
                 n if Algorithm::from_header(n).is_some() => false,
@@ -334,7 +345,7 @@ impl Service {
             return Ok(self.list_buckets());
         }
         if key.is_empty() {
-            return self.bucket(method, bucket, &query, payload);
+            return self.bucket(request, bucket, &query, payload);
         }
         if key.len() > MAX_KEY {
             return Err(S3Error::new(400, "KeyTooLongError", "Your key is too long"));
@@ -344,25 +355,41 @@ impl Service {
 
     fn bucket<R: BufRead>(
         &self,
-        method: &str,
+        request: &Request,
         bucket: &str,
         query: &Query,
         payload: impl FnOnce() -> Result<Payload<R>>,
     ) -> Result<Response> {
-        match method {
+        let locked = request
+            .header("x-amz-bucket-object-lock-enabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        match request.method.as_str() {
             "PUT" if query.has("versioning") => {
                 query.only(&["versioning"])?;
                 self.require(bucket)?;
                 self.put_versioning(bucket, &read_small(payload()?)?)
             }
+            "PUT" if query.has("object-lock") => {
+                query.only(&["object-lock"])?;
+                self.require(bucket)?;
+                self.put_lock_config(bucket, &read_small(payload()?)?)
+            }
             "PUT" => {
                 query.only(&[])?;
                 // The only content is a region constraint, which has no effect.
                 read_small(payload()?)?;
-                match self.store.create_bucket(bucket) {
+                let made = if locked {
+                    self.store.create_locked_bucket(bucket)
+                } else {
+                    self.store.create_bucket(bucket)
+                };
+                match made {
                     // As in the us-east-1 region: creating your own bucket
-                    // again succeeds and changes nothing.
-                    Err(e) if e.code == "BucketAlreadyOwnedByYou" => {}
+                    // again succeeds and changes nothing. But not if it asks
+                    // for a lock the bucket does not have.
+                    Err(e)
+                        if e.code == "BucketAlreadyOwnedByYou"
+                            && (!locked || self.store.lock_config(bucket)?.is_some()) => {}
                     other => other?,
                 }
                 Ok(Response::new(200).header("location", format!("/{bucket}")))
@@ -389,13 +416,18 @@ impl Service {
                 query.only(&["versioning"])?;
                 self.get_versioning(bucket)
             }
+            "GET" if query.has("object-lock") => {
+                query.only(&["object-lock"])?;
+                self.get_lock_config(bucket)
+            }
             "GET" if query.has("versions") => self.list_versions(bucket, query),
             "GET" if query.has("uploads") => self.list_uploads(bucket, query),
             "GET" => self.list_objects(bucket, query),
             "POST" if query.has("delete") => {
                 query.only(&["delete"])?;
                 self.require(bucket)?;
-                self.delete_objects(bucket, &read_small(payload()?)?)
+                let bypass = lock::bypasses(request);
+                self.delete_objects(bucket, &read_small(payload()?)?, bypass)
             }
             "POST" => Err(S3Error::not_implemented("This POST is not implemented")),
             _ => Err(method_not_allowed()),
@@ -410,6 +442,9 @@ impl Service {
         query: &Query,
         payload: impl FnOnce() -> Result<Payload<R>>,
     ) -> Result<Response> {
+        if query.has("retention") || query.has("legal-hold") {
+            return self.object_lock(request, bucket, key, query, payload);
+        }
         let upload = query.get("uploadId")?;
         match request.method.as_str() {
             "PUT" => {
@@ -470,6 +505,7 @@ impl Service {
                             bucket,
                             key,
                             headers,
+                            lock::asked(request)?,
                             &request.precondition(),
                             &mut payload,
                         )?;

@@ -8,6 +8,8 @@
 //! DIR/buckets/NAME/objects/H    one file per object, H = hex SHA-256 of the key
 //! DIR/buckets/NAME/objects/H.*  one file per later version (see `version`)
 //! DIR/buckets/NAME/uploads/ID/  multipart uploads in progress
+//! DIR/buckets/NAME/object-lock  present if the bucket has object lock
+//! DIR/buckets/NAME/locks/       changed retentions and holds (see `lock`)
 //! ```
 //!
 //! An object file is the data followed by its metadata and a fixed footer, so
@@ -16,11 +18,13 @@
 //! Everything is flushed before a request is answered.
 
 mod condition;
+mod lock;
 mod multipart;
 mod verify;
 mod version;
 
 pub use condition::{Precondition, etag_listed};
+pub use lock::{LockConfig, ObjectLock, Period, Retention, RetentionMode};
 
 pub use multipart::{Chosen, Completion, MAX_PARTS, PartInfo, Upload, UploadChecksum};
 pub use verify::{Data, Report, scrub};
@@ -219,6 +223,7 @@ impl From<&Meta> for Entry {
 struct Bucket {
     created: u64,
     versioning: Versioning,
+    lock: Option<LockConfig>,
     objects: BTreeMap<String, Versions>,
 }
 
@@ -338,6 +343,15 @@ impl Store {
     }
 
     pub fn create_bucket(&self, name: &str) -> Result<()> {
+        self.new_bucket(name, false)
+    }
+
+    /// A bucket with object lock, and so with versioning, from the start.
+    pub fn create_locked_bucket(&self, name: &str) -> Result<()> {
+        self.new_bucket(name, true)
+    }
+
+    fn new_bucket(&self, name: &str, locked: bool) -> Result<()> {
         if !valid_bucket_name(name) {
             return Err(S3Error::new(
                 400,
@@ -358,6 +372,12 @@ impl Store {
         fs::create_dir(staging.join("objects"))?;
         let created = now_ms();
         write_synced(&staging.join("created"), created.to_string().as_bytes())?;
+        let mut versioning = Versioning::Never;
+        if locked {
+            versioning = Versioning::Enabled;
+            Versioning::write(&staging, versioning)?;
+            lock::prepare(&staging)?;
+        }
         sync_dir(&staging)?;
         fs::rename(&staging, self.bucket_dir(name))?;
         sync_dir(&self.root.join("buckets"))?;
@@ -365,7 +385,8 @@ impl Store {
             name.to_string(),
             Bucket {
                 created,
-                versioning: Versioning::Never,
+                versioning,
+                lock: locked.then(LockConfig::default),
                 objects: BTreeMap::new(),
             },
         );
@@ -403,12 +424,14 @@ impl Store {
         bucket: &str,
         key: &str,
         headers: Vec<(String, String)>,
+        lock: ObjectLock,
         precondition: &Precondition,
         payload: &mut Payload<R>,
     ) -> Result<(Meta, Digests, Version)> {
         // Spares the upload when the answer is already known; the check that
         // counts is the one made while committing.
         self.check(bucket, key, precondition)?;
+        self.new_lock(bucket, lock)?;
         let mut staged = self.stage()?;
         let digests = staged.fill(payload, MAX_OBJECT)?;
         let mut meta = Meta {
@@ -421,6 +444,7 @@ impl Store {
             parts: Vec::new(),
         };
         meta.set_checksum(digests.checksum.clone());
+        self.new_lock(bucket, lock)?.note(&mut meta.headers);
         staged.seal(&meta)?;
         let version = self.commit(bucket, &staged, &meta, precondition)?;
         Ok((meta, digests, version))
@@ -428,12 +452,14 @@ impl Store {
 
     /// Copies an object, or replaces its headers when `headers` is given. The
     /// copy keeps the kind of checksum of the source unless another is asked for.
+    #[allow(clippy::too_many_arguments)]
     pub fn copy(
         &self,
         from: (&str, &str, Option<&str>),
         to: (&str, &str),
         headers: Option<Vec<(String, String)>>,
         algorithm: Option<Algorithm>,
+        lock: ObjectLock,
         precondition: &Precondition,
         check: impl FnOnce(&Meta) -> Result<()>,
     ) -> Result<(Meta, Version, Option<String>)> {
@@ -448,6 +474,7 @@ impl Store {
             ));
         }
         self.check(to.0, to.1, precondition)?;
+        self.new_lock(to.0, lock)?;
         let mut staged = self.stage()?;
         let mut payload = reread(file, source.size);
         if let Some(a) = algorithm.or(source.checksum().map(|c| c.algorithm)) {
@@ -467,6 +494,8 @@ impl Store {
             parts: Vec::new(),
         };
         meta.set_checksum(digests.checksum);
+        // The copy is locked as asked, never as its source was.
+        self.new_lock(to.0, lock)?.note(&mut meta.headers);
         staged.seal(&meta)?;
         let version = self.commit(to.0, &staged, &meta, precondition)?;
         Ok((meta, version, source_version))
@@ -514,6 +543,14 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         .parse()
         .unwrap_or(0);
     let mut versioning = Versioning::read(dir)?;
+    let lock = LockConfig::read(dir)?;
+    if lock.is_some() && versioning != Versioning::Enabled {
+        eprintln!(
+            "girnel: {} has object lock; treating its versioning as enabled",
+            dir.display()
+        );
+        versioning = Versioning::Enabled;
+    }
     let mut objects: BTreeMap<String, Versions> = BTreeMap::new();
     let directory = dir.join("objects");
     for file in fs::read_dir(&directory)? {
@@ -529,7 +566,12 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         };
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         match Version::from_file(name, &meta) {
-            Some(version) => objects.entry(meta.key).or_default().insert(version),
+            Some(mut version) => {
+                if let Some(changed) = lock::read_change(dir, name)? {
+                    version.lock = changed;
+                }
+                objects.entry(meta.key).or_default().insert(version);
+            }
             None => eprintln!("girnel: misplaced object file {}", path.display()),
         }
     }
@@ -552,6 +594,7 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
     Ok(Bucket {
         created,
         versioning,
+        lock,
         objects,
     })
 }
@@ -644,6 +687,7 @@ mod tests {
             "bkt",
             key,
             vec![("content-type".into(), "a/b".into())],
+            ObjectLock::default(),
             &Precondition::default(),
             &mut p,
         )
@@ -692,7 +736,11 @@ mod tests {
         };
         let mut p = Payload::new(&b"new"[..], Mode::Plain(None), expect);
         let always = Precondition::default();
-        assert!(s.put("bkt", "k", Vec::new(), &always, &mut p).is_err());
+        let free = ObjectLock::default();
+        assert!(
+            s.put("bkt", "k", Vec::new(), free, &always, &mut p)
+                .is_err()
+        );
         assert_eq!(current(&s, "k").0.size, 3);
         assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
@@ -716,7 +764,8 @@ mod tests {
                             let mut p =
                                 Payload::new(&data[..], Mode::Plain(None), Expect::default());
                             start.wait();
-                            s.put("bkt", "k", Vec::new(), precondition, &mut p)
+                            let free = ObjectLock::default();
+                            s.put("bkt", "k", Vec::new(), free, precondition, &mut p)
                                 .map_err(|e| e.code)
                                 .map(|r| r.0.md5)
                         })
@@ -743,7 +792,7 @@ mod tests {
                 if_match: Some(current(&s, "k").0.etag()),
                 ..Precondition::default()
             });
-            s.delete("bkt", "k", None, &Precondition::default())
+            s.delete("bkt", "k", None, false, &Precondition::default())
                 .unwrap();
         }
         assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);

@@ -175,6 +175,7 @@ impl Service {
             bucket,
             key,
             query.get("versionId")?,
+            super::lock::bypasses(request),
             &request.precondition(),
         )?;
         let r = Response::new(204).version(done.version);
@@ -185,7 +186,12 @@ impl Service {
         })
     }
 
-    pub(super) fn delete_objects(&self, bucket: &str, body: &[u8]) -> Result<Response> {
+    pub(super) fn delete_objects(
+        &self,
+        bucket: &str,
+        body: &[u8],
+        bypass: bool,
+    ) -> Result<Response> {
         let (keys, quiet) = parse_delete(body)?;
         let results: Vec<(Deletion, Result<Deleted>)> = keys
             .into_iter()
@@ -194,9 +200,10 @@ impl Service {
                     if_match: d.etag.clone(),
                     ..Precondition::default()
                 };
+                let version = d.version.as_deref();
                 let result = self
                     .store
-                    .delete(bucket, &d.key, d.version.as_deref(), &precondition);
+                    .delete(bucket, &d.key, version, bypass, &precondition);
                 (d, result)
             })
             .collect();

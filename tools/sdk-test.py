@@ -3,7 +3,7 @@
 
 usage: sdk-test.py PATH-TO-GIRNEL      (needs boto3)
 """
-import base64, hashlib, http.client, io, os, shutil, socket, subprocess, sys, tempfile, time
+import base64, datetime, hashlib, http.client, io, os, shutil, socket, subprocess, sys, tempfile, time
 import urllib.parse, zlib
 
 import boto3
@@ -357,6 +357,70 @@ def presigned(server):
     assert fetch("GET", good)[0] == 404
 
 
+def object_lock(s3):
+    """Makes locked objects and returns what must still hold after a restart."""
+    b = {"Bucket": "vault"}
+    s3.create_bucket(ObjectLockEnabledForBucket=True, **b)
+    assert s3.get_object_lock_configuration(**b)["ObjectLockConfiguration"] == {"ObjectLockEnabled": "Enabled"}
+    assert s3.get_bucket_versioning(**b)["Status"] == "Enabled"
+    expect("InvalidBucketState", s3.put_bucket_versioning,
+           VersioningConfiguration={"Status": "Suspended"}, **b)
+    expect("InvalidRequest", s3.put_object, Bucket="demo", Key="x", Body=b"x",
+           ObjectLockLegalHoldStatus="ON")
+    expect("404", s3.head_object, Bucket="demo", Key="x")
+    # Short enough to wait out at the end.
+    soon = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) + datetime.timedelta(seconds=15)
+    later = soon + datetime.timedelta(days=30)
+    strict = s3.put_object(Key="strict", Body=b"c", ObjectLockMode="COMPLIANCE",
+                           ObjectLockRetainUntilDate=soon, **b)["VersionId"]
+    rule = {"ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 2}}}
+    s3.put_object_lock_configuration(ObjectLockConfiguration=rule, **b)
+    assert s3.get_object_lock_configuration(**b)["ObjectLockConfiguration"] == rule
+    soft = s3.put_object(Key="soft", Body=b"g", **b)["VersionId"]
+    kept = s3.get_object_retention(Key="soft", **b)["Retention"]
+    assert kept["Mode"] == "GOVERNANCE" and kept["RetainUntilDate"] > soon
+    # A copy is locked by the destination, not by what its source had.
+    copy = s3.copy_object(Key="copy", CopySource={"Key": "strict", **b}, **b)["VersionId"]
+    assert s3.head_object(Key="copy", **b)["ObjectLockMode"] == "GOVERNANCE"
+    s3.put_object_lock_configuration(ObjectLockConfiguration={"ObjectLockEnabled": "Enabled"}, **b)
+    up = s3.create_multipart_upload(Key="held", ObjectLockLegalHoldStatus="ON", **b)["UploadId"]
+    etag = s3.upload_part(Key="held", UploadId=up, PartNumber=1, Body=b"h", **b)["ETag"]
+    held = s3.complete_multipart_upload(
+        Key="held", UploadId=up, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": etag}]}, **b)["VersionId"]
+    expect("NoSuchObjectLockConfiguration", s3.get_object_retention, Key="held", **b)
+    expect("AccessDenied", s3.put_object_retention, Key="soft",
+           Retention={"Mode": "GOVERNANCE", "RetainUntilDate": soon}, **b)
+    s3.put_object_retention(Key="soft", Retention={"Mode": "GOVERNANCE", "RetainUntilDate": later}, **b)
+    for bypass in (False, True):
+        expect("AccessDenied", s3.put_object_retention, Key="strict", BypassGovernanceRetention=bypass,
+               Retention={"Mode": "GOVERNANCE", "RetainUntilDate": later}, **b)
+        expect("AccessDenied", s3.delete_object, Key="strict", VersionId=strict,
+               BypassGovernanceRetention=bypass, **b)
+        expect("AccessDenied", s3.delete_object, Key="held", VersionId=held,
+               BypassGovernanceRetention=bypass, **b)
+    return {"strict": strict, "soft": soft, "copy": copy, "held": held, "soon": soon, "later": later}
+
+
+def unlock(s3, was):
+    b = {"Bucket": "vault"}
+    h = s3.head_object(Key="strict", **b)
+    assert (h["ObjectLockMode"], h["ObjectLockRetainUntilDate"]) == ("COMPLIANCE", was["soon"])
+    assert s3.get_object_retention(Key="soft", **b)["Retention"]["RetainUntilDate"] == was["later"]
+    assert s3.get_object_legal_hold(Key="held", **b)["LegalHold"] == {"Status": "ON"}
+    names = [{"Key": k, "VersionId": was[k]} for k in ("soft", "copy", "held")]
+    r = s3.delete_objects(Delete={"Objects": names}, **b)
+    assert sorted(e["Code"] for e in r["Errors"]) == ["AccessDenied"] * 3, r
+    s3.put_object_legal_hold(Key="held", LegalHold={"Status": "OFF"}, **b)
+    r = s3.delete_objects(Delete={"Objects": names}, BypassGovernanceRetention=True, **b)
+    assert "Errors" not in r and len(r["Deleted"]) == 3, r
+    expect("AccessDenied", s3.delete_object, Key="strict", VersionId=was["strict"], **b)
+    left = (was["soon"] - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    time.sleep(max(0, left) + 1)
+    s3.delete_object(Key="strict", VersionId=was["strict"], **b)
+    s3.delete_bucket(**b)
+
+
 def scrub(binary, data):
     r = subprocess.run([binary, "scrub", data], capture_output=True, text=True)
     return r.returncode, r.stdout
@@ -457,6 +521,7 @@ def main():
         checksums(s3)
         presigned(server)
         versioning(s3)
+        locked = object_lock(s3)
 
         c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
         c.request("PUT", "/demo/anon", body=b"x")
@@ -475,6 +540,7 @@ def main():
         server.stop()
         server = Server(binary, data)
         s3 = server.client()
+        unlock(s3, locked)
         assert s3.get_object(Bucket="demo", Key="big")["Body"].read() == big
         everything = [o["Key"] for o in s3.list_objects(Bucket="demo")["Contents"]]
         assert sorted(everything) == sorted(keys + ["big", "empty"])

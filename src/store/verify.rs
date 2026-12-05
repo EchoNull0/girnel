@@ -1,6 +1,7 @@
 //! Checking stored data against its digest: while it is read, and over a whole
 //! data directory.
 
+use super::lock;
 use super::multipart::read_info;
 use super::*;
 use sha2::{Digest, Sha256};
@@ -121,6 +122,18 @@ impl Report {
         if let Err(e) = Versioning::read(dir) {
             self.bad(dir, e);
         }
+        if let Err(e) = LockConfig::read(dir) {
+            self.bad(dir, e);
+        }
+        let locks = dir.join(lock::LOCKS);
+        if locks.try_exists()? {
+            for path in entries(&locks)? {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if let Err(e) = lock::read_change(dir, name) {
+                    self.bad(&path, e);
+                }
+            }
+        }
         let uploads = dir.join("uploads");
         if !uploads.try_exists()? {
             return Ok(());
@@ -186,8 +199,16 @@ mod tests {
 
     fn put(s: &Store, key: &str, data: &[u8]) {
         let mut p = Payload::new(data, Mode::Plain(None), Expect::default());
-        s.put("bkt", key, Vec::new(), &Precondition::default(), &mut p)
-            .unwrap();
+        let free = ObjectLock::default();
+        s.put(
+            "bkt",
+            key,
+            Vec::new(),
+            free,
+            &Precondition::default(),
+            &mut p,
+        )
+        .unwrap();
     }
 
     fn flip(path: &Path, at: usize) {
@@ -218,7 +239,9 @@ mod tests {
         s.create_bucket("bkt").unwrap();
         put(&s, "k", b"0123456789");
         put(&s, "empty", b"");
-        let id = s.create_upload("bkt", "up", Vec::new(), None).unwrap();
+        let id = s
+            .create_upload("bkt", "up", Vec::new(), None, ObjectLock::default())
+            .unwrap();
         let mut p = Payload::new(&b"part"[..], Mode::Plain(None), Expect::default());
         s.put_part("bkt", "up", &id, 1, &mut p).unwrap();
         assert!(scrub(&dir).is_err(), "not while the store is open");
@@ -248,6 +271,7 @@ mod tests {
                 ("bkt", "c"),
                 None,
                 None,
+                ObjectLock::default(),
                 &always,
                 |_| Ok(())
             )

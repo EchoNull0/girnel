@@ -151,6 +151,57 @@ pub fn iso8601(ms: u64) -> String {
     )
 }
 
+/// An ISO 8601 date and time with a zone, as milliseconds since 1970:
+/// `2013-05-24T00:00:00Z`, perhaps with a fraction or an offset like `+09:00`.
+pub fn parse_iso8601(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if !s.is_ascii() || b.len() < 20 {
+        return None;
+    }
+    if [b[4], b[7], b[10], b[13], b[16]] != *b"--T::" {
+        return None;
+    }
+    let compact = format!(
+        "{}{}{}T{}{}{}Z",
+        &s[..4],
+        &s[5..7],
+        &s[8..10],
+        &s[11..13],
+        &s[14..16],
+        &s[17..19]
+    );
+    let seconds = parse_amz_date(&compact)?;
+    let mut rest = &s[19..];
+    let mut millis = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        millis = format!("{:0<3}", &fraction[..digits.min(3)]).parse().ok()?;
+        rest = &fraction[digits..];
+    }
+    let offset = if rest == "Z" {
+        0
+    } else {
+        let sign = match rest.as_bytes().first()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let (hours, minutes) = rest[1..].split_once(':')?;
+        let two = |v: &str, limit: i64| {
+            (v.len() == 2 && v.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| v.parse::<i64>().ok())
+                .flatten()
+                .filter(|n| *n < limit)
+        };
+        sign * (two(hours, 24)? * 3600 + two(minutes, 60)? * 60)
+    };
+    let ms = (seconds - offset).checked_mul(1000)?.checked_add(millis)?;
+    u64::try_from(ms).ok()
+}
+
 /// `Fri, 24 May 2013 00:00:00 GMT`
 pub fn http_date(ms: u64) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
@@ -232,6 +283,25 @@ mod tests {
             Some(1_369_353_600)
         );
         assert_eq!(parse_http_date("yesterday"), None);
+        for same in [
+            "2013-05-24T00:00:00.007Z",
+            "2013-05-24T00:00:00.007999Z",
+            "2013-05-24T09:00:00.007+09:00",
+            "2013-05-23T22:30:00.007-01:30",
+        ] {
+            assert_eq!(parse_iso8601(same), Some(1_369_353_600_007), "{same}");
+        }
+        for bad in [
+            "2013-05-24T00:00:00",
+            "2013-05-24T00:00:00.Z",
+            "2013-05-24 00:00:00Z",
+            "2013-13-24T00:00:00Z",
+            "2013-05-24T00:00:00+0900",
+            "1960-01-01T00:00:00Z",
+            "yesterday, or thereabouts",
+        ] {
+            assert_eq!(parse_iso8601(bad), None, "{bad}");
+        }
     }
 
     #[test]

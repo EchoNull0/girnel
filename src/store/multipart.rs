@@ -169,7 +169,12 @@ impl Store {
         key: &str,
         mut headers: Vec<(String, String)>,
         checksum: Option<UploadChecksum>,
+        lock: ObjectLock,
     ) -> Result<String> {
+        // Refused now if the bucket cannot lock; the default is applied when
+        // the upload completes.
+        self.new_lock(bucket, lock)?;
+        lock.note(&mut headers);
         if let Some(c) = checksum {
             headers.push((ALGORITHM.into(), c.algorithm.name().into()));
             if c.whole {
@@ -435,6 +440,8 @@ impl Store {
             (None, None) => None,
         };
         check_declared(completion, checksum.as_ref())?;
+        let asked =
+            ObjectLock::of(&info).ok_or_else(|| S3Error::internal("unreadable object lock"))?;
         let mut meta = Meta {
             key: key.to_string(),
             size,
@@ -445,6 +452,7 @@ impl Store {
             parts: sizes,
         };
         meta.set_checksum(checksum);
+        self.new_lock(bucket, asked)?.note(&mut meta.headers);
         staged.seal(&meta)?;
 
         let objects = self.bucket_dir(bucket).join("objects");

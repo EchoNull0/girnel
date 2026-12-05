@@ -86,9 +86,13 @@ impl Service {
         key: &str,
     ) -> Result<Response> {
         let checksum = upload_checksum(request)?;
-        let id = self
-            .store
-            .create_upload(bucket, key, stored_headers(request)?, checksum)?;
+        let id = self.store.create_upload(
+            bucket,
+            key,
+            stored_headers(request)?,
+            checksum,
+            super::lock::asked(request)?,
+        )?;
         let xml = Xml::new().root("InitiateMultipartUploadResult", |x| {
             x.text("Bucket", bucket);
             x.text("Key", key);
