@@ -22,6 +22,10 @@ TLS proxy in front.
   multipart uploads.
 - Buckets: create, delete, head, list.
 - Objects: put (up to 5 GiB), get, head, delete, batch delete, user metadata.
+  Keep metadata to ASCII, as AWS advises: header bytes that are not UTF-8 are
+  refused, and UTF-8 is stored and returned byte for byte, without the RFC 2047
+  encoding that S3 applies (the AWS SDK for Python refuses non-ASCII metadata
+  itself).
 - Reading ranges and single parts; `If-Match`, `If-None-Match` and the date
   conditions on reads and on copy sources.
 - Conditional writes: `If-Match` and `If-None-Match` on put, copy and multipart
@@ -106,6 +110,10 @@ may or may not be there. Check the disk, and run a scrub, before relying on it a
 separate metadata database; the key index is rebuilt from the files at start. Keys are hashed into
 file names, so `a` and `a/b` can both exist.
 
+A newer version opens the data directory of an older one as it is; there is no conversion step.
+`tools/upgrade-test.py` checks that the answers stay the same, and CI runs it from the first public
+version and from a later one. Going back to an older version is not supported.
+
 Known limits:
 
 - Reads of a range or a single part are not checked, and neither is a copy of a
@@ -156,6 +164,7 @@ test found this.
 
     cargo test                                  # includes AWS's documented signature examples
     python3 tools/sdk-test.py target/release/girnel      # needs boto3; all checksums with boto3[crt]
+    python3 tools/upgrade-test.py OLD target/release/girnel   # a binary of an earlier version
     python3 tools/crash-test.py target/release/girnel    # kills a busy server 30 times; needs boto3
     python3 tools/browser-test.py target/release/girnel  # a page in Chromium, Firefox, WebKit; needs boto3, playwright
     python3 tools/fuzz-test.py target/release/girnel     # 20000 damaged requests; no panic, no 5xx but 501

@@ -75,6 +75,21 @@ def refusal_during_upload(server):
         c.close()
 
 
+def unreadable_header(server):
+    """A header value that is not UTF-8 is refused in words a client can read."""
+    c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
+    try:
+        for expect_header in ({}, {"Expect": "100-continue"}):
+            c.request("PUT", "/demo/latin", body=b"x",
+                      headers=dict({"x-amz-meta-a": "caf\xe9"}, **expect_header))
+            r = c.getresponse()
+            body = r.read()
+            assert r.status == 400 and b"<Code>InvalidArgument</Code>" in body, (r.status, body)
+            assert b"x-amz-meta-a" in body, body
+    finally:
+        c.close()
+
+
 def delimited(s3):
     r = s3.list_objects_v2(Bucket="demo", Delimiter="/")
     prefixes = [p["Prefix"] for p in r["CommonPrefixes"]]
@@ -831,6 +846,7 @@ def main():
         assert s3.get_object(Bucket="demo", Key="empty")["Body"].read() == b""
         early_answers(s3)
         refusal_during_upload(server)
+        unreadable_header(server)
 
         expect("NoSuchKey", s3.get_object, Bucket="demo", Key="nothing")
         expect("404", s3.head_object, Bucket="demo", Key="nothing")

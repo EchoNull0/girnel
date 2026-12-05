@@ -245,10 +245,20 @@ impl Request {
 
 impl Service {
     pub fn handle<R: BufRead>(&self, request: &Request, body: R) -> Response {
+        let result = self.route(request, body);
+        self.answer(request, result)
+    }
+
+    /// The answer to a request that is refused before it is looked at.
+    pub fn refuse(&self, request: &Request, error: S3Error) -> Response {
+        self.answer(request, Err(error))
+    }
+
+    fn answer(&self, request: &Request, result: Result<Response>) -> Response {
         let mut id = [0u8; 8];
         let _ = getrandom::fill(&mut id);
         let id = hex(&id);
-        let mut response = self.route(request, body).unwrap_or_else(|e| {
+        let mut response = result.unwrap_or_else(|e| {
             let with_headers = |mut r: Response| {
                 for (name, value) in &e.headers {
                     r = r.header(name, value.clone());

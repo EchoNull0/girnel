@@ -34,6 +34,26 @@ jobs:
           sudo mount -o loop "$RUNNER_TEMP/small.img" "$RUNNER_TEMP/small"
           sudo chown "$USER" "$RUNNER_TEMP/small"
           python tools/full-disk-test.py target/release/girnel --dir "$RUNNER_TEMP/small"
+  upgrade:
+    # Data directories written by earlier versions, opened by this one: the
+    # first public version, and one from after the last new kind of file.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - run: python -m pip install "boto3[crt]"
+      - run: |
+          for commit in e569961 72e0859; do
+            git worktree add "$RUNNER_TEMP/$commit" "$commit"
+            (cd "$RUNNER_TEMP/$commit" && cargo build --release --locked)
+            python tools/upgrade-test.py "$RUNNER_TEMP/$commit/target/release/girnel" target/release/girnel
+          done
   browser:
     strategy:
       fail-fast: false

@@ -1,7 +1,8 @@
 //! HTTP/1.1 on top of hyper. Each request is handled on a blocking thread, which
 //! pulls the body as it needs it; an unauthorized body is never kept.
 
-use crate::s3::{Content, Request, Service};
+use crate::error::S3Error;
+use crate::s3::{Content, Request, Response, Service};
 use crate::store::Data;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
@@ -221,11 +222,12 @@ async fn respond(
 ) -> hyper::Response<Reply> {
     let (head, body) = request.into_parts();
     let mut headers = Vec::with_capacity(head.headers.len());
+    let mut unreadable = None;
     for (name, value) in &head.headers {
-        let Ok(value) = std::str::from_utf8(value.as_bytes()) else {
-            return plain(400);
-        };
-        headers.push((name.as_str().to_string(), value.to_string()));
+        match std::str::from_utf8(value.as_bytes()) {
+            Ok(value) => headers.push((name.as_str().to_string(), value.to_string())),
+            Err(_) => unreadable = Some(name.as_str().to_string()),
+        }
     }
     let request = Request {
         method: head.method.as_str().to_string(),
@@ -242,6 +244,16 @@ async fn respond(
         .iter()
         .any(|(n, v)| n == "expect" && v.eq_ignore_ascii_case("100-continue"));
     let empty = body.is_end_stream();
+    if let Some(name) = unreadable {
+        let error = S3Error::invalid_argument(format!("The value of header {name} is not UTF-8"));
+        return finish(
+            service.refuse(&request, error),
+            body,
+            expects,
+            empty,
+            expects,
+        );
+    }
     let wanted = Arc::new(AtomicBool::new(false));
     let reader = BodyReader {
         wanted: wanted.clone(),
@@ -258,6 +270,18 @@ async fn respond(
     let Ok((response, body)) = result else {
         return plain(500);
     };
+    // A body that waits for a `100 Continue` that never went out stays unsent.
+    let unsent = expects && !wanted.load(Ordering::Relaxed);
+    finish(response, body, expects, empty, unsent)
+}
+
+fn finish(
+    response: Response,
+    body: Incoming,
+    expects: bool,
+    empty: bool,
+    unsent: bool,
+) -> hyper::Response<Reply> {
     let mut out = plain(response.status);
     for (name, value) in response.headers {
         let (Ok(name), Ok(value)) = (
@@ -268,8 +292,6 @@ async fn respond(
         };
         out.headers_mut().append(name, value);
     }
-    // A body that waits for a `100 Continue` that never went out stays unsent.
-    let unsent = expects && !wanted.load(Ordering::Relaxed);
     if expects && (empty || unsent) {
         out.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
