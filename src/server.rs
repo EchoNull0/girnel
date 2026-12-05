@@ -11,13 +11,14 @@ use hyper::server::conn::http1::Connection;
 use hyper::service::{HttpService, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::io::{self, BufRead, Read};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{Instant, Sleep};
@@ -28,6 +29,10 @@ const MAX_CONNECTIONS: usize = 256;
 const FILES_PER_CONNECTION: u64 = 4;
 /// Open files kept for everything else.
 const OTHER_FILES: u64 = 64;
+/// Connections that may wait to be accepted, where the system allows as many.
+/// The usual 128 is soon full when many clients arrive at once, and one turned
+/// away tries again only after a second or more.
+const BACKLOG: u32 = 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an answer may wait for the client to take any of it. Generous,
@@ -498,6 +503,29 @@ fn open_files(wanted: u64) -> io::Result<u64> {
 fn connections(files: u64) -> usize {
     let fit = files.saturating_sub(OTHER_FILES) / FILES_PER_CONNECTION;
     usize::try_from(fit).map_or(MAX_CONNECTIONS, |n| n.clamp(1, MAX_CONNECTIONS))
+}
+
+/// Listens on the first address `address` stands for that can be bound.
+pub async fn listen(address: &str) -> io::Result<TcpListener> {
+    let mut failed = io::Error::new(io::ErrorKind::InvalidInput, "no address to listen on");
+    for address in tokio::net::lookup_host(address).await? {
+        match listen_on(address) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
+}
+
+fn listen_on(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    // So that a restart need not wait out the connections of the last run.
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(BACKLOG)
 }
 
 /// Serves until something arrives on `stop`. Then no more connections are

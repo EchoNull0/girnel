@@ -142,6 +142,10 @@ Known limits:
   not pause for more than 60 seconds, nor an answer go untaken for more than 5
   minutes. Nothing else limits what one client can take up: one that keeps
   every connection busy keeps everyone else out.
+- Up to 1024 connections may wait to be accepted, or as many as the system
+  allows if that is fewer: `net.core.somaxconn` on Linux, `kern.ipc.somaxconn`
+  (128 unless raised) on macOS. Beyond that new clients are not answered and try
+  again, which delays them by a second or more.
 - A client that resets its connection in the middle of an upload may keep its
   place, and the room its unfinished upload takes, until those 60 seconds are
   over: on macOS a reset sent with much data in flight does not always arrive.

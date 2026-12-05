@@ -123,7 +123,7 @@ fn run(
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(&listen).await?;
+        let listener = girnel::server::listen(&listen).await?;
         let stop = signals()?;
         eprintln!("girnel: listening on http://{}", listener.local_addr()?);
         girnel::server::serve(listener, service, stop).await
