@@ -112,7 +112,7 @@ class Request:
         return head.encode() + b"\r\n" + self.body
 
 
-def send(port, data):
+def send(port, data, whole=True):
     """The status and body of the answer; no status if the server hung up."""
     got = b""
     with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
@@ -122,7 +122,8 @@ def send(port, data):
             pass            # answered and closed before it had it all
         # A request that promised more than it sends is cut off after a while.
         # Not at once: the server takes a closed side for a client that left.
-        s.settimeout(0.5)
+        # One that was sent whole is given its time; a flush can take a while.
+        s.settimeout(10 if whole else 0.5)
         cut = False
         while True:
             try:
@@ -410,7 +411,7 @@ def main():
                     whole = False
                     if b"keep" in wire:
                         continue
-            status, body = send(server.port, wire)
+            status, body = send(server.port, wire, whole)
             statuses[status] = statuses.get(status, 0) + 1
             # Only a request broken on the way may go without an answer.
             assert status is not None or not whole, "no answer"
