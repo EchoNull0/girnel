@@ -5,12 +5,13 @@
 
 mod multipart;
 mod transfer;
+mod versions;
 
 use crate::auth::{self, Credentials, Signed};
 use crate::body::{self, Expect, Payload};
 use crate::checksum::{Algorithm, Checksum};
 use crate::error::{Result, S3Error};
-use crate::store::{Data, Entry, MAX_OBJECT, PRIVATE, Precondition, Store, rolled_up};
+use crate::store::{Data, Entry, MAX_OBJECT, PRIVATE, Precondition, Store, Versioning};
 use crate::util::{base64_decode, hex, http_date, iso8601, now_ms, percent_decode, uri_encode};
 use crate::xml::Xml;
 use std::io::{BufRead, Read};
@@ -67,6 +68,12 @@ impl Response {
     fn header(mut self, name: &str, value: impl Into<String>) -> Response {
         self.headers.push((name.to_string(), value.into()));
         self
+    }
+    fn version(self, id: Option<String>) -> Response {
+        match id {
+            Some(id) => self.header("x-amz-version-id", id),
+            None => self,
+        }
     }
     fn checksum(self, c: &Checksum) -> Response {
         self.header(c.algorithm.header(), c.value.clone())
@@ -226,8 +233,14 @@ impl Service {
         let _ = getrandom::fill(&mut id);
         let id = hex(&id);
         let mut response = self.route(request, body).unwrap_or_else(|e| {
+            let with_headers = |mut r: Response| {
+                for (name, value) in &e.headers {
+                    r = r.header(name, value.clone());
+                }
+                r
+            };
             if request.method == "HEAD" {
-                return Response::new(e.status);
+                return with_headers(Response::new(e.status));
             }
             let xml = Xml::new().bare("Error", |x| {
                 x.text("Code", e.code);
@@ -235,7 +248,7 @@ impl Service {
                 x.text("Resource", &request.path);
                 x.text("RequestId", &id);
             });
-            Response::xml(e.status, xml)
+            with_headers(Response::xml(e.status, xml))
         });
         response = response.header("x-amz-request-id", id);
         response.header("server", "girnel")
@@ -337,6 +350,11 @@ impl Service {
         payload: impl FnOnce() -> Result<Payload<R>>,
     ) -> Result<Response> {
         match method {
+            "PUT" if query.has("versioning") => {
+                query.only(&["versioning"])?;
+                self.require(bucket)?;
+                self.put_versioning(bucket, &read_small(payload()?)?)
+            }
             "PUT" => {
                 query.only(&[])?;
                 // The only content is a region constraint, which has no effect.
@@ -369,12 +387,7 @@ impl Service {
             }
             "GET" if query.has("versioning") => {
                 query.only(&["versioning"])?;
-                self.require(bucket)?;
-                // Empty: versioning has never been enabled.
-                Ok(Response::xml(
-                    200,
-                    Xml::new().root("VersioningConfiguration", |_| {}),
-                ))
+                self.get_versioning(bucket)
             }
             "GET" if query.has("versions") => self.list_versions(bucket, query),
             "GET" if query.has("uploads") => self.list_uploads(bucket, query),
@@ -444,6 +457,7 @@ impl Service {
                 // The client hears of a checksum only if it or its upload
                 // asked for one.
                 let mut asked = payload.algorithm().is_some();
+                let mut version = None;
                 let (etag, digests) = match part {
                     Some((id, number)) => {
                         asked |= self.store.upload_checksum(bucket, key, id)?.is_some();
@@ -452,17 +466,19 @@ impl Service {
                         (crate::store::etag(&info.md5, 0), digests)
                     }
                     None => {
-                        let (meta, digests) = self.store.put(
+                        let (meta, digests, made) = self.store.put(
                             bucket,
                             key,
                             headers,
                             &request.precondition(),
                             &mut payload,
                         )?;
+                        // The `null` version of a suspended bucket is not told.
+                        version = (!made.null).then(|| made.id());
                         (meta.etag(), digests)
                     }
                 };
-                let r = Response::new(200).header("etag", etag);
+                let r = Response::new(200).header("etag", etag).version(version);
                 Ok(match digests.checksum.filter(|_| asked) {
                     Some(c) => r.checksum(&c),
                     None => r,
@@ -476,11 +492,7 @@ impl Service {
                     self.store.abort_upload(bucket, key, id)?;
                     Ok(Response::new(204))
                 }
-                None => {
-                    version_is_null(query)?;
-                    self.store.delete(bucket, key, &request.precondition())?;
-                    Ok(Response::new(204))
-                }
+                None => self.delete_object(request, bucket, key, query),
             },
             "POST" if query.has("uploads") => {
                 query.only(&["uploads"])?;
@@ -575,7 +587,7 @@ impl Service {
                 x.text("EncodingType", "url");
             }
             if v2 {
-                let count = list.objects.len() + list.prefixes.len();
+                let count = list.items.len() + list.prefixes.len();
                 x.text("KeyCount", &count.to_string());
                 if let Some(t) = token {
                     x.text("ContinuationToken", t);
@@ -588,7 +600,7 @@ impl Service {
             }
             page.delimiter(x);
             if list.truncated
-                && let Some(last) = &list.last
+                && let Some((last, _)) = &list.last
             {
                 if v2 {
                     x.text("NextContinuationToken", &hex(last.as_bytes()));
@@ -596,7 +608,7 @@ impl Service {
                     x.text("NextMarker", &page.encode(last));
                 }
             }
-            for (key, entry) in &list.objects {
+            for (key, entry) in &list.items {
                 x.element("Contents", |x| {
                     x.text("Key", &page.encode(key));
                     describe(x, entry);
@@ -609,147 +621,6 @@ impl Service {
         });
         Ok(Response::xml(200, xml))
     }
-
-    /// Without versioning every object is its own single version, `null`.
-    fn list_versions(&self, bucket: &str, query: &Query) -> Result<Response> {
-        query.only(&[
-            "versions",
-            "prefix",
-            "delimiter",
-            "max-keys",
-            "key-marker",
-            "version-id-marker",
-            "encoding-type",
-        ])?;
-        if !matches!(query.get("version-id-marker")?, None | Some("" | "null")) {
-            return Err(S3Error::invalid_argument("Unknown version id"));
-        }
-        let page = Page::parse(query)?;
-        let after = query.get("key-marker")?.unwrap_or("");
-        let list = self
-            .store
-            .list(bucket, page.prefix, page.delimiter, after, page.max)?;
-        let xml = Xml::new().root("ListVersionsResult", |x| {
-            x.text("Name", bucket);
-            x.text("Prefix", &page.encode(page.prefix));
-            x.text("KeyMarker", &page.encode(after));
-            x.text("MaxKeys", &page.max.to_string());
-            x.text("IsTruncated", &list.truncated.to_string());
-            if page.url {
-                x.text("EncodingType", "url");
-            }
-            page.delimiter(x);
-            if list.truncated
-                && let Some(last) = &list.last
-            {
-                x.text("NextKeyMarker", &page.encode(last));
-                // A rolled-up prefix is not a version.
-                if rolled_up(last, page.prefix, page.delimiter) != Some(last.as_str()) {
-                    x.text("NextVersionIdMarker", "null");
-                }
-            }
-            for (key, entry) in &list.objects {
-                x.element("Version", |x| {
-                    x.text("Key", &page.encode(key));
-                    x.text("VersionId", "null");
-                    x.text("IsLatest", "true");
-                    describe(x, entry);
-                    self.owner(x);
-                });
-            }
-            page.common_prefixes(x, &list.prefixes);
-        });
-        Ok(Response::xml(200, xml))
-    }
-
-    fn delete_objects(&self, bucket: &str, body: &[u8]) -> Result<Response> {
-        let (keys, quiet) = parse_delete(body)?;
-        let results: Vec<(String, Option<String>, Result<()>)> = keys
-            .into_iter()
-            .map(|d| {
-                let precondition = Precondition {
-                    if_match: d.etag,
-                    ..Precondition::default()
-                };
-                let result = match d.version.as_deref() {
-                    None | Some("null") => self.store.delete(bucket, &d.key, &precondition),
-                    Some(_) => Err(S3Error::new(404, "NoSuchVersion", "Unknown version id")),
-                };
-                (d.key, d.version, result)
-            })
-            .collect();
-        let xml = Xml::new().root("DeleteResult", |x| {
-            for (key, version, result) in &results {
-                let entry = |x: &mut Xml| {
-                    x.text("Key", key);
-                    if let Some(v) = version {
-                        x.text("VersionId", v);
-                    }
-                };
-                match result {
-                    Ok(()) if quiet => {}
-                    Ok(()) => x.element("Deleted", entry),
-                    Err(e) => x.element("Error", |x| {
-                        entry(x);
-                        x.text("Code", e.code);
-                        x.text("Message", &e.message);
-                    }),
-                }
-            }
-        });
-        Ok(Response::xml(200, xml))
-    }
-}
-
-struct Deletion {
-    key: String,
-    version: Option<String>,
-    /// Delete only the object that has this ETag.
-    etag: Option<String>,
-}
-
-fn parse_delete(body: &[u8]) -> Result<(Vec<Deletion>, bool)> {
-    let text = std::str::from_utf8(body).map_err(|_| S3Error::malformed_xml())?;
-    let document = roxmltree::Document::parse(text).map_err(|_| S3Error::malformed_xml())?;
-    let root = document.root_element();
-    if root.tag_name().name() != "Delete" {
-        return Err(S3Error::malformed_xml());
-    }
-    let (mut keys, mut quiet) = (Vec::new(), false);
-    for node in root.children().filter(|n| n.is_element()) {
-        match node.tag_name().name() {
-            "Quiet" => quiet = node.text() == Some("true"),
-            "Object" => {
-                let (mut key, mut version, mut etag) = (None, None, None);
-                for field in node.children().filter(|n| n.is_element()) {
-                    let value = field.text().unwrap_or("").to_string();
-                    match field.tag_name().name() {
-                        "Key" => key = Some(value),
-                        "VersionId" => version = Some(value),
-                        "ETag" => etag = Some(value),
-                        // Other conditions must not be ignored.
-                        other => {
-                            return Err(S3Error::not_implemented(format!(
-                                "Deletion field {other} is not implemented"
-                            )));
-                        }
-                    }
-                }
-                keys.push(Deletion {
-                    key: key
-                        .filter(|k| !k.is_empty())
-                        .ok_or_else(S3Error::malformed_xml)?,
-                    version,
-                    etag,
-                });
-            }
-            _ => return Err(S3Error::malformed_xml()),
-        }
-    }
-    if keys.is_empty() || keys.len() > MAX_KEYS {
-        return Err(S3Error::malformed_xml());
-    }
-    Ok((keys, quiet))
 }
 
 struct Page<'a> {
@@ -819,14 +690,6 @@ fn method_not_allowed() -> S3Error {
     S3Error::new(405, "MethodNotAllowed", "The method is not allowed here")
 }
 
-fn version_is_null(query: &Query) -> Result<()> {
-    query.only(&["versionId"])?;
-    match query.get("versionId")? {
-        None | Some("null") => Ok(()),
-        Some(_) => Err(S3Error::new(404, "NoSuchVersion", "Unknown version id")),
-    }
-}
-
 fn read_small<R: BufRead>(mut payload: Payload<R>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     (&mut payload)
@@ -893,28 +756,4 @@ fn unhex(s: &str) -> Option<String> {
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     String::from_utf8(bytes).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delete_documents() {
-        let (keys, quiet) = parse_delete(
-            b"<Delete><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>",
-        )
-        .unwrap();
-        assert_eq!((keys[0].key.as_str(), quiet), ("a&b", true));
-        let deep = format!(
-            "<Delete>{}{}</Delete>",
-            "<a>".repeat(200_000),
-            "</a>".repeat(200_000)
-        );
-        // On a thread with the stack size of a worker: must not overflow.
-        std::thread::spawn(move || assert!(parse_delete(deep.as_bytes()).is_err()))
-            .join()
-            .unwrap();
-        assert!(parse_delete(b"<!DOCTYPE x []><Delete/>").is_err());
-    }
 }

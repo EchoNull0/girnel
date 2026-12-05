@@ -4,7 +4,9 @@
 //! DIR/lock
 //! DIR/tmp/                      uploads in progress; emptied at start
 //! DIR/buckets/NAME/created      creation time, milliseconds
+//! DIR/buckets/NAME/versioning   present once versioning has been configured
 //! DIR/buckets/NAME/objects/H    one file per object, H = hex SHA-256 of the key
+//! DIR/buckets/NAME/objects/H.*  one file per later version (see `version`)
 //! DIR/buckets/NAME/uploads/ID/  multipart uploads in progress
 //! ```
 //!
@@ -16,16 +18,19 @@
 mod condition;
 mod multipart;
 mod verify;
+mod version;
 
 pub use condition::{Precondition, etag_listed};
 
 pub use multipart::{Chosen, Completion, MAX_PARTS, PartInfo, Upload, UploadChecksum};
 pub use verify::{Data, Report, scrub};
+use version::Versions;
+pub use version::{Deleted, Listed, Page, Version, Versioning};
 
 use crate::body::{Digests, Expect, Mode, Payload};
 use crate::checksum::{Algorithm, Checksum};
 use crate::error::{Result, S3Error};
-use crate::util::{hex, now_ms, sha256};
+use crate::util::{hex, http_date, now_ms, sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Take, Write};
@@ -213,16 +218,8 @@ impl From<&Meta> for Entry {
 
 struct Bucket {
     created: u64,
-    objects: BTreeMap<String, Entry>,
-}
-
-pub struct Listing {
-    pub objects: Vec<(String, Entry)>,
-    /// Keys rolled up at the delimiter.
-    pub prefixes: Vec<String>,
-    pub truncated: bool,
-    /// The last key or rolled-up prefix returned: where the next page starts.
-    pub last: Option<String>,
+    versioning: Versioning,
+    objects: BTreeMap<String, Versions>,
 }
 
 /// The prefix under which a delimited listing rolls `key` up, if it does.
@@ -234,26 +231,12 @@ pub fn rolled_up<'a>(key: &'a str, prefix: &str, delimiter: &str) -> Option<&'a 
     Some(&key[..prefix.len() + at + delimiter.len()])
 }
 
-/// The least string greater than every string that starts with `prefix`.
-fn beyond(prefix: &str) -> Option<String> {
-    let mut s = prefix.to_string();
-    while let Some(c) = s.pop() {
-        let next = match c {
-            '\u{d7ff}' => Some('\u{e000}'),
-            c => char::from_u32(c as u32 + 1),
-        };
-        if let Some(next) = next {
-            s.push(next);
-            return Some(s);
-        }
-    }
-    None
-}
-
 pub struct Store {
     root: PathBuf,
     buckets: Mutex<BTreeMap<String, Bucket>>,
     next_tmp: AtomicU64,
+    /// The sequence number of the newest version.
+    sequence: AtomicU64,
     /// Held for the life of the store: one process per directory.
     _lock: File,
 }
@@ -304,6 +287,7 @@ impl Store {
         sync_dir(root)?;
 
         let mut buckets = BTreeMap::new();
+        let mut sequence = 0;
         for dir in fs::read_dir(root.join("buckets"))? {
             let dir = dir?;
             let Ok(name) = dir.file_name().into_string() else {
@@ -312,29 +296,17 @@ impl Store {
             if !valid_bucket_name(&name) {
                 continue;
             }
-            let created = fs::read_to_string(dir.path().join("created"))?
-                .trim()
-                .parse()
-                .unwrap_or(0);
-            let mut objects = BTreeMap::new();
-            for file in fs::read_dir(dir.path().join("objects"))? {
-                let path = file?.path();
-                let meta = File::open(&path).and_then(|mut f| read_meta(&mut f));
-                match meta {
-                    Ok(m) if path.file_name() == Some(object_name(&m.key).as_ref()) => {
-                        objects.insert(m.key.clone(), Entry::from(&m));
-                    }
-                    // Left in place for the operator; never deleted here.
-                    Ok(_) => eprintln!("girnel: misplaced object file {}", path.display()),
-                    Err(e) => eprintln!("girnel: skipping {}: {e}", path.display()),
-                }
+            let bucket = load_bucket(&dir.path())?;
+            for versions in bucket.objects.values() {
+                sequence = sequence.max(versions.latest().map_or(0, |v| v.order.0));
             }
-            buckets.insert(name, Bucket { created, objects });
+            buckets.insert(name, bucket);
         }
         Ok(Store {
             root: root.to_path_buf(),
             buckets: Mutex::new(buckets),
             next_tmp: AtomicU64::new(0),
+            sequence: AtomicU64::new(sequence),
             _lock: lock,
         })
     }
@@ -393,6 +365,7 @@ impl Store {
             name.to_string(),
             Bucket {
                 created,
+                versioning: Versioning::Never,
                 objects: BTreeMap::new(),
             },
         );
@@ -432,7 +405,7 @@ impl Store {
         headers: Vec<(String, String)>,
         precondition: &Precondition,
         payload: &mut Payload<R>,
-    ) -> Result<(Meta, Digests)> {
+    ) -> Result<(Meta, Digests, Version)> {
         // Spares the upload when the answer is already known; the check that
         // counts is the one made while committing.
         self.check(bucket, key, precondition)?;
@@ -449,22 +422,22 @@ impl Store {
         };
         meta.set_checksum(digests.checksum.clone());
         staged.seal(&meta)?;
-        self.commit(bucket, &staged, &meta, precondition)?;
-        Ok((meta, digests))
+        let version = self.commit(bucket, &staged, &meta, precondition)?;
+        Ok((meta, digests, version))
     }
 
     /// Copies an object, or replaces its headers when `headers` is given. The
     /// copy keeps the kind of checksum of the source unless another is asked for.
     pub fn copy(
         &self,
-        from: (&str, &str),
+        from: (&str, &str, Option<&str>),
         to: (&str, &str),
         headers: Option<Vec<(String, String)>>,
         algorithm: Option<Algorithm>,
         precondition: &Precondition,
         check: impl FnOnce(&Meta) -> Result<()>,
-    ) -> Result<Meta> {
-        let (source, file) = self.get(from.0, from.1)?;
+    ) -> Result<(Meta, Version, Option<String>)> {
+        let (source, file, source_version) = self.get(from.0, from.1, from.2)?;
         check(&source)?;
         if !self.has_bucket(to.0) {
             return Err(S3Error::no_such_bucket());
@@ -495,8 +468,8 @@ impl Store {
         };
         meta.set_checksum(digests.checksum);
         staged.seal(&meta)?;
-        self.commit(to.0, &staged, &meta, precondition)?;
-        Ok(meta)
+        let version = self.commit(to.0, &staged, &meta, precondition)?;
+        Ok((meta, version, source_version))
     }
 
     fn stage(&self) -> Result<Staged> {
@@ -509,7 +482,7 @@ impl Store {
     fn check(&self, bucket: &str, key: &str, precondition: &Precondition) -> Result<()> {
         let buckets = self.lock();
         let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
-        precondition.check(b.objects.get(key))
+        precondition.check(b.objects.get(key).and_then(Versions::current))
     }
 
     /// Makes a sealed file the object named in its metadata.
@@ -519,130 +492,68 @@ impl Store {
         staged: &Staged,
         meta: &Meta,
         precondition: &Precondition,
-    ) -> Result<()> {
-        let objects = self.bucket_dir(bucket).join("objects");
-        {
+    ) -> Result<Version> {
+        let version = {
             let mut buckets = self.lock();
             let b = buckets
                 .get_mut(bucket)
                 .ok_or_else(S3Error::no_such_bucket)?;
             // Under the same lock as the change, so nothing comes between.
-            precondition.check(b.objects.get(&meta.key))?;
-            fs::rename(&staged.temp.0, objects.join(object_name(&meta.key)))?;
-            b.objects.insert(meta.key.clone(), Entry::from(meta));
-        }
-        sync_if_present(&objects)?;
-        Ok(())
-    }
-
-    /// The metadata of an object and its file, positioned at the data.
-    pub fn get(&self, bucket: &str, key: &str) -> Result<(Meta, File)> {
-        let mut file = {
-            let buckets = self.lock();
-            let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
-            if !b.objects.contains_key(key) {
-                return Err(S3Error::no_such_key());
-            }
-            // Opened under the lock; later replacement does not affect it.
-            File::open(
-                self.bucket_dir(bucket)
-                    .join("objects")
-                    .join(object_name(key)),
-            )?
+            precondition.check(b.objects.get(&meta.key).and_then(Versions::current))?;
+            self.install(bucket, b, &staged.temp.0, meta, false)?
         };
-        let meta = read_meta(&mut file)?;
-        if meta.key != key {
-            return Err(S3Error::internal("object file holds a different key"));
-        }
-        Ok((meta, file))
+        sync_if_present(&self.bucket_dir(bucket).join("objects"))?;
+        Ok(version)
     }
+}
 
-    /// Deleting a key that does not exist succeeds, as in S3, whatever the
-    /// precondition: there is nothing it could protect.
-    pub fn delete(&self, bucket: &str, key: &str, precondition: &Precondition) -> Result<()> {
-        let objects = self.bucket_dir(bucket).join("objects");
-        {
-            let mut buckets = self.lock();
-            let b = buckets
-                .get_mut(bucket)
-                .ok_or_else(S3Error::no_such_bucket)?;
-            if let Some(current) = b.objects.get(key) {
-                precondition.check(Some(current))?;
-                fs::remove_file(objects.join(object_name(key)))?;
-                b.objects.remove(key);
+/// Reads a bucket directory into its index.
+fn load_bucket(dir: &Path) -> io::Result<Bucket> {
+    let created = fs::read_to_string(dir.join("created"))?
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let mut versioning = Versioning::read(dir)?;
+    let mut objects: BTreeMap<String, Versions> = BTreeMap::new();
+    let directory = dir.join("objects");
+    for file in fs::read_dir(&directory)? {
+        let path = file?.path();
+        let meta = File::open(&path).and_then(|mut f| read_meta(&mut f));
+        let meta = match meta {
+            Ok(meta) => meta,
+            // Left in place for the operator; never deleted here.
+            Err(e) => {
+                eprintln!("girnel: skipping {}: {e}", path.display());
+                continue;
             }
-        }
-        // Flushed even when there was nothing to remove: another request may
-        // have removed it and not flushed yet.
-        sync_if_present(&objects)?;
-        Ok(())
-    }
-
-    /// Up to `max` objects and rolled-up prefixes under `prefix` that sort
-    /// after `after`.
-    pub fn list(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        delimiter: &str,
-        after: &str,
-        max: usize,
-    ) -> Result<Listing> {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let buckets = self.lock();
-        let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
-        let mut from = if after >= prefix {
-            Excluded(after.to_string())
-        } else {
-            Included(prefix.to_string())
         };
-        let mut out = Listing {
-            objects: Vec::new(),
-            prefixes: Vec::new(),
-            truncated: false,
-            last: None,
-        };
-        let mut count = 0;
-        'seek: loop {
-            let start = match &from {
-                Excluded(s) => Excluded(s.as_str()),
-                Included(s) => Included(s.as_str()),
-                Unbounded => Unbounded,
-            };
-            for (key, entry) in b.objects.range::<str, _>((start, Unbounded)) {
-                if !key.starts_with(prefix) {
-                    break 'seek;
-                }
-                let group = rolled_up(key, prefix, delimiter);
-                // A prefix at or before the marker was on an earlier page.
-                let seen = group.is_some_and(|g| g <= after);
-                if !seen {
-                    if count == max {
-                        out.truncated = max > 0;
-                        break 'seek;
-                    }
-                    count += 1;
-                    out.last = Some(group.unwrap_or(key).to_string());
-                }
-                match group {
-                    None => out.objects.push((key.clone(), entry.clone())),
-                    Some(g) => {
-                        if !seen {
-                            out.prefixes.push(g.to_string());
-                        }
-                        // Jump over everything else under this prefix.
-                        match beyond(g) {
-                            Some(next) => from = Included(next),
-                            None => break 'seek,
-                        }
-                        continue 'seek;
-                    }
-                }
-            }
-            break;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        match Version::from_file(name, &meta) {
+            Some(version) => objects.entry(meta.key).or_default().insert(version),
+            None => eprintln!("girnel: misplaced object file {}", path.display()),
         }
-        Ok(out)
     }
+    for (key, versions) in &mut objects {
+        // Left by a stop between making a `null` version and removing the one
+        // it replaced.
+        for old in versions.replaced() {
+            fs::remove_file(directory.join(old.file_name(key)))?;
+            versions.remove(old.order);
+            sync_dir(&directory)?;
+        }
+        if versioning == Versioning::Never && versions.latest().is_some_and(|v| v.order != (0, 0)) {
+            eprintln!(
+                "girnel: {} holds versions but no versioning state; treating it as suspended",
+                dir.display()
+            );
+            versioning = Versioning::Suspended;
+        }
+    }
+    Ok(Bucket {
+        created,
+        versioning,
+        objects,
+    })
 }
 
 /// A file being written under `tmp/`.
@@ -739,6 +650,11 @@ mod tests {
         .map(|r| r.0)
     }
 
+    fn current(s: &Store, key: &str) -> (Meta, File) {
+        let (meta, file, _) = s.get("bkt", key, None).unwrap();
+        (meta, file)
+    }
+
     #[test]
     fn objects_survive_reopening() {
         let dir = scratch("reopen");
@@ -751,14 +667,14 @@ mod tests {
         assert!(Store::open(&dir).is_err(), "second process must be refused");
         drop(s);
         let s = Store::open(&dir).unwrap();
-        let keys: Vec<_> = s.list("bkt", "", "", "", 100).unwrap().objects;
+        let keys: Vec<_> = s.list("bkt", "", "", "", 100).unwrap().items;
         let keys: Vec<_> = keys.iter().map(|k| k.0.as_str()).collect();
         assert_eq!(keys, ["../x", "A", "a", "a/", "a/b", "ü"]);
-        let (meta, mut file) = s.get("bkt", "a/b").unwrap();
+        let (meta, mut file) = current(&s, "a/b");
         let mut data = vec![0; meta.size as usize];
         file.read_exact(&mut data).unwrap();
         assert_eq!(data, b"a/b");
-        assert_eq!(s.list("bkt", "a", "", "a", 1).unwrap().objects[0].0, "a/");
+        assert_eq!(s.list("bkt", "a", "", "a", 1).unwrap().items[0].0, "a/");
         assert!(s.list("bkt", "a", "", "a", 1).unwrap().truncated);
         assert_eq!(s.delete_bucket("bkt").unwrap_err().code, "BucketNotEmpty");
         fs::remove_dir_all(dir).unwrap();
@@ -777,7 +693,7 @@ mod tests {
         let mut p = Payload::new(&b"new"[..], Mode::Plain(None), expect);
         let always = Precondition::default();
         assert!(s.put("bkt", "k", Vec::new(), &always, &mut p).is_err());
-        assert_eq!(s.get("bkt", "k").unwrap().0.size, 3);
+        assert_eq!(current(&s, "k").0.size, 3);
         assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -814,7 +730,7 @@ mod tests {
                         .iter()
                         .all(|r| matches!(r, Ok(_) | Err("PreconditionFailed")))
                 );
-                assert_eq!(&s.get("bkt", "k").unwrap().0.md5, won[0]);
+                assert_eq!(&current(&s, "k").0.md5, won[0]);
             });
         };
         for _ in 0..20 {
@@ -824,10 +740,11 @@ mod tests {
             });
             put(&s, "k", b"base").unwrap();
             race(&Precondition {
-                if_match: Some(s.get("bkt", "k").unwrap().0.etag()),
+                if_match: Some(current(&s, "k").0.etag()),
                 ..Precondition::default()
             });
-            s.delete("bkt", "k", &Precondition::default()).unwrap();
+            s.delete("bkt", "k", None, &Precondition::default())
+                .unwrap();
         }
         assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
@@ -845,7 +762,7 @@ mod tests {
         raw[10] ^= 1;
         fs::write(&path, raw).unwrap();
         let s = Store::open(&dir).unwrap();
-        assert_eq!(s.get("bkt", "k").unwrap_err().code, "NoSuchKey");
+        assert_eq!(s.get("bkt", "k", None).unwrap_err().code, "NoSuchKey");
         assert_eq!(s.delete_bucket("bkt").unwrap_err().code, "BucketNotEmpty");
         assert!(path.exists());
         fs::remove_dir_all(dir).unwrap();
@@ -891,8 +808,7 @@ mod tests {
                     let (mut got, mut after) = (Vec::new(), String::new());
                     loop {
                         let page = s.list("bkt", prefix, delimiter, &after, max).unwrap();
-                        let mut items: Vec<String> =
-                            page.objects.into_iter().map(|o| o.0).collect();
+                        let mut items: Vec<String> = page.items.into_iter().map(|o| o.0).collect();
                         items.extend(page.prefixes);
                         items.sort_unstable();
                         assert!(items.len() <= max);
@@ -900,7 +816,7 @@ mod tests {
                         if !page.truncated {
                             break;
                         }
-                        after = page.last.unwrap();
+                        after = page.last.unwrap().0;
                     }
                     assert_eq!(got, want, "{prefix:?} {delimiter:?} {max}");
                 }

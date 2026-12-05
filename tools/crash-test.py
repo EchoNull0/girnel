@@ -4,8 +4,9 @@
 usage: crash-test.py PATH-TO-GIRNEL [ROUNDS [SEED]]      (needs boto3)
 
 Writers put, delete, copy and join multipart uploads, each on its own keys, and
-the server is killed at a random moment. After the restart every answered change
-must be there; the one change each writer had in flight must have happened
+the server is killed at a random moment. The bucket starts unversioned, is then
+versioned and later suspended. After the restart every answered change must be
+there, including every version that was given an id; the one change each writer had in flight must have happened
 completely or not at all; and a scrub must find nothing damaged.
 
 This covers the death of the process. It says nothing about power loss, where
@@ -61,6 +62,7 @@ class Writer:
         self.keys = ["w%d/%d" % (number, i) for i in range(KEYS)]
         self.content = {}       # key -> bytes, as last answered
         self.pending = None     # (key, bytes or None) sent but not answered
+        self.versions = {}      # (key, version id) -> digest of an answered version
         self.answered = {}      # operation -> count
         self.error = None
 
@@ -80,6 +82,7 @@ class Writer:
             self.pending = (key, body)
             r = s3.put_object(Bucket="crash", Key=key, Body=body)
             assert r.get("ETag") == '"%s"' % hashlib.md5(body).hexdigest(), r
+            self.keep(key, r, body)
         elif kind == "delete":
             body = None
             self.pending = (key, body)
@@ -90,7 +93,8 @@ class Writer:
             if source == key:
                 return
             self.pending = (key, body)
-            s3.copy_object(Bucket="crash", Key=key, CopySource={"Bucket": "crash", "Key": source})
+            r = s3.copy_object(Bucket="crash", Key=key, CopySource={"Bucket": "crash", "Key": source})
+            self.keep(key, r, body)
         else:
             pieces = [r.randbytes(PART), self.data()]
             body = b"".join(pieces)
@@ -102,14 +106,27 @@ class Writer:
                 parts.append({"PartNumber": n, "ETag": etag})
             # Only the completion changes what the key holds.
             self.pending = (key, body)
-            s3.complete_multipart_upload(Bucket="crash", Key=key, UploadId=up,
-                                         MultipartUpload={"Parts": parts})
+            r = s3.complete_multipart_upload(Bucket="crash", Key=key, UploadId=up,
+                                             MultipartUpload={"Parts": parts})
+            self.keep(key, r, body)
         if body is None:
             self.content.pop(key, None)
         else:
             self.content[key] = body
         self.pending = None
         self.answered[kind] = self.answered.get(kind, 0) + 1
+
+    def keep(self, key, answer, body):
+        if "VersionId" in answer:
+            self.versions[key, answer["VersionId"]] = digest(body)
+
+    def check_versions(self, s3, listed):
+        """Every version with an id is still listed; a few are read back."""
+        lost = set(self.versions) - listed
+        assert not lost, "lost versions: %r" % sorted(lost)[:5]
+        for key, version in self.random.sample(sorted(self.versions), min(3, len(self.versions))):
+            got = s3.get_object(Bucket="crash", Key=key, VersionId=version)["Body"].read()
+            assert digest(got) == self.versions[key, version], (key, version)
 
     def run(self, s3, stop):
         try:
@@ -161,6 +178,10 @@ def main():
     try:
         server.client().create_bucket(Bucket="crash")
         for round_number in range(rounds):
+            state = {rounds // 4: "Enabled", rounds * 3 // 4: "Suspended"}.get(round_number)
+            if state:
+                server.client().put_bucket_versioning(
+                    Bucket="crash", VersioningConfiguration={"Status": state})
             stop = threading.Event()
             threads = [threading.Thread(target=w.run, args=(server.client(), stop)) for w in writers]
             for t in threads:
@@ -184,7 +205,11 @@ def main():
             for page in s3.get_paginator("list_objects_v2").paginate(Bucket="crash"):
                 stored.update(o["Key"] for o in page.get("Contents", []))
             assert stored <= {k for w in writers for k in w.keys}, stored
+            listed = set()
+            for page in s3.get_paginator("list_object_versions").paginate(Bucket="crash"):
+                listed.update((v["Key"], v["VersionId"]) for v in page.get("Versions", []))
             for w in writers:
+                w.check_versions(s3, listed)
                 happened = w.check(s3, stored)
                 if happened is not None:
                     outcomes[happened] += 1
@@ -198,6 +223,7 @@ def main():
         print("answered:", ", ".join("%s %d" % i for i in sorted(totals.items())))
         print("in flight at a kill: %d had happened, %d had not; %d uploads left over"
               % (outcomes[True], outcomes[False], leftover))
+        print("versions with ids kept: %d" % sum(len(w.versions) for w in writers))
         print("crash test: ok, %d rounds" % rounds)
     finally:
         server.stop()

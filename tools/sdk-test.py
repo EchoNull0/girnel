@@ -93,6 +93,71 @@ def copies(s3):
     s3.delete_object(Bucket="demo", Key="copy of a")
 
 
+def versioning(s3):
+    b = {"Bucket": "versions"}
+    s3.create_bucket(**b)
+    assert "Status" not in s3.get_bucket_versioning(**b)
+    assert "VersionId" not in s3.put_object(Key="k", Body=b"plain", **b)
+    s3.put_bucket_versioning(VersioningConfiguration={"Status": "Enabled"}, **b)
+    assert s3.get_bucket_versioning(**b)["Status"] == "Enabled"
+    one = s3.put_object(Key="k", Body=b"one", **b)["VersionId"]
+    two = s3.put_object(Key="k", Body=b"two", IfMatch='"%s"' % hashlib.md5(b"one").hexdigest(), **b)["VersionId"]
+
+    def body(**kwargs):
+        return s3.get_object(Key="k", **b, **kwargs)["Body"].read()
+    assert (body(), body(VersionId=one), body(VersionId="null")) == (b"two", b"one", b"plain")
+    r = s3.delete_object(Key="k", **b)
+    marker = r["VersionId"]
+    assert r["DeleteMarker"]
+    try:
+        s3.get_object(Key="k", **b)
+        raise AssertionError("read a deleted object")
+    except ClientError as e:
+        headers = e.response["ResponseMetadata"]["HTTPHeaders"]
+        assert e.response["Error"]["Code"] == "NoSuchKey"
+        assert headers["x-amz-delete-marker"] == "true" and headers["x-amz-version-id"] == marker
+    expect("MethodNotAllowed", s3.get_object, Key="k", VersionId=marker, **b)
+    expect("NoSuchVersion", s3.get_object, Key="k", VersionId="0" * 32, **b)
+    assert "Contents" not in s3.list_objects_v2(**b)
+    # A deleted key is absent to a condition too.
+    s3.put_object(Key="k", Body=b"three", IfNoneMatch="*", **b)
+    pages = s3.get_paginator("list_object_versions").paginate(PaginationConfig={"PageSize": 1}, **b)
+    versions, markers = [], []
+    for page in pages:
+        versions += [(v["VersionId"], v["IsLatest"]) for v in page.get("Versions", [])]
+        markers += [v["VersionId"] for v in page.get("DeleteMarkers", [])]
+    assert [v[1] for v in versions] == [True, False, False, False], versions
+    assert [v[0] for v in versions][1:] == [two, one, "null"] and markers == [marker]
+    r = s3.copy_object(Key="restored", CopySource={"Key": "k", "VersionId": one, **b}, **b)
+    assert r["CopySourceVersionId"] == one and r["VersionId"] != one
+    s3.copy_object(Key="k", CopySource={"Key": "k", "VersionId": two, **b}, **b)
+    assert body() == b"two"
+    expect("InvalidRequest", s3.copy_object, Key="x", CopySource={"Key": "k", "VersionId": marker, **b}, **b)
+    up = s3.create_multipart_upload(Key="k", **b)["UploadId"]
+    etag = s3.upload_part(Key="k", UploadId=up, PartNumber=1, Body=b"parts", **b)["ETag"]
+    done = {"Key": "k", "UploadId": up, "MultipartUpload": {"Parts": [{"PartNumber": 1, "ETag": etag}]}, **b}
+    made = s3.complete_multipart_upload(**done)["VersionId"]
+    assert s3.complete_multipart_upload(**done)["VersionId"] == made
+    assert body(VersionId=made) == b"parts"
+
+    s3.put_bucket_versioning(VersioningConfiguration={"Status": "Suspended"}, **b)
+    assert "VersionId" not in s3.put_object(Key="k", Body=b"suspended", **b)
+    assert (body(), body(VersionId="null"), body(VersionId=made)) == (b"suspended", b"suspended", b"parts")
+    r = s3.delete_object(Key="k", **b)
+    assert r["DeleteMarker"] and r["VersionId"] == "null"
+    expect("BucketNotEmpty", s3.delete_bucket, **b)
+    r = s3.delete_objects(Delete={"Objects": [{"Key": "restored"}]}, **b)
+    assert r["Deleted"][0]["DeleteMarker"] and r["Deleted"][0]["DeleteMarkerVersionId"] == "null"
+    while True:
+        page = s3.list_object_versions(MaxKeys=3, **b)
+        found = [{"Key": v["Key"], "VersionId": v["VersionId"]}
+                 for v in page.get("Versions", []) + page.get("DeleteMarkers", [])]
+        if not found:
+            break
+        assert "Errors" not in s3.delete_objects(Delete={"Objects": found}, **b)
+    s3.delete_bucket(**b)
+
+
 def multipart(s3, server):
     # The SDK's transfer manager: multipart upload, ranged download, multipart copy.
     data = os.urandom(23 * 1024 * 1024 + 11)
@@ -381,7 +446,7 @@ def main():
         expect("PreconditionFailed", s3.get_object, Bucket="demo", Key="a", IfMatch='"x"')
         expect("304", s3.get_object, Bucket="demo", Key="a", IfNoneMatch=tag)
         expect("NotImplemented", s3.put_bucket_versioning, Bucket="demo",
-               VersioningConfiguration={"Status": "Enabled"})
+               VersioningConfiguration={"Status": "Enabled", "MFADelete": "Enabled"})
         assert s3.get_object(Bucket="demo", Key="a")["Body"].read() == b"data of a"
 
         delimited(s3)
@@ -391,6 +456,7 @@ def main():
         conditions(s3)
         checksums(s3)
         presigned(server)
+        versioning(s3)
 
         c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
         c.request("PUT", "/demo/anon", body=b"x")

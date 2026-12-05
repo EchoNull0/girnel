@@ -109,10 +109,17 @@ impl Report {
         for path in entries(&dir.join("objects"))? {
             self.objects += 1;
             if let Some(meta) = self.file(&path)
-                && path.file_name() != Some(object_name(&meta.key).as_ref())
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| Version::from_file(n, &meta))
+                    .is_none()
             {
                 self.bad(&path, "the file name does not belong to its key");
             }
+        }
+        if let Err(e) = Versioning::read(dir) {
+            self.bad(dir, e);
         }
         let uploads = dir.join("uploads");
         if !uploads.try_exists()? {
@@ -190,7 +197,7 @@ mod tests {
     }
 
     fn drain(s: &Store, key: &str, start: u64, length: u64) -> io::Result<u64> {
-        let (meta, file) = s.get("bkt", key).unwrap();
+        let (meta, file, _) = s.get("bkt", key, None).unwrap();
         let mut data = Data::new(file, &meta, start, length)?;
         let mut got = 0;
         loop {
@@ -236,11 +243,18 @@ mod tests {
         assert_eq!(drain(&s, "empty", 0, 0).unwrap(), 0);
         let always = Precondition::default();
         assert!(
-            s.copy(("bkt", "k"), ("bkt", "c"), None, None, &always, |_| Ok(()))
-                .is_err()
+            s.copy(
+                ("bkt", "k", None),
+                ("bkt", "c"),
+                None,
+                None,
+                &always,
+                |_| Ok(())
+            )
+            .is_err()
         );
         assert!(
-            s.copy_part(("bkt", "k"), None, ("bkt", "up"), &id, 2, |_| Ok(()))
+            s.copy_part(("bkt", "k", None), None, ("bkt", "up"), &id, 2, |_| Ok(()))
                 .is_err()
         );
         assert_eq!(s.list_parts("bkt", "up", &id).unwrap().len(), 1);

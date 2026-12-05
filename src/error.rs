@@ -7,6 +7,8 @@ pub struct S3Error {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// Headers the answer carries besides the usual ones.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 pub type Result<T> = std::result::Result<T, S3Error>;
@@ -17,7 +19,12 @@ impl S3Error {
             status,
             code,
             message: message.into(),
+            headers: Vec::new(),
         }
+    }
+    pub fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
     }
     pub fn invalid_argument(m: impl Into<String>) -> Self {
         Self::new(400, "InvalidArgument", m)

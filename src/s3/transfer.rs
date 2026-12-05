@@ -121,26 +121,24 @@ fn override_headers(headers: &mut Vec<(String, String)>, query: &Query) -> Resul
     Ok(())
 }
 
-/// `x-amz-copy-source`: bucket and key.
-fn copy_source(value: &str) -> Result<(String, String)> {
+/// `x-amz-copy-source`: bucket, key and perhaps a version.
+fn copy_source(value: &str) -> Result<(String, String, Option<String>)> {
     let bad = || S3Error::invalid_argument("Invalid x-amz-copy-source");
     let (path, version) = match value.split_once('?') {
         None => (value, None),
-        Some((path, query)) => (path, Some(query)),
-    };
-    match version {
-        None | Some("versionId=null") => {}
-        Some(v) if v.starts_with("versionId=") => {
-            return Err(S3Error::new(404, "NoSuchVersion", "Unknown version id"));
+        Some((path, query)) => {
+            let id = query.strip_prefix("versionId=").filter(|v| !v.is_empty());
+            (path, Some(id.ok_or_else(bad)?.to_string()))
         }
-        Some(_) => return Err(bad()),
-    }
+    };
     let path = percent_decode(path)
         .and_then(|p| String::from_utf8(p).ok())
         .ok_or_else(bad)?;
     let path = path.strip_prefix('/').unwrap_or(&path);
     match path.split_once('/') {
-        Some((b, k)) if !b.is_empty() && !k.is_empty() => Ok((b.to_string(), k.to_string())),
+        Some((b, k)) if !b.is_empty() && !k.is_empty() => {
+            Ok((b.to_string(), k.to_string(), version))
+        }
         _ => Err(bad()),
     }
 }
@@ -157,10 +155,7 @@ impl Service {
         let mut allowed = vec!["versionId", "partNumber"];
         allowed.extend(OVERRIDES);
         query.only(&allowed)?;
-        if !matches!(query.get("versionId")?, None | Some("null")) {
-            return Err(S3Error::new(404, "NoSuchVersion", "Unknown version id"));
-        }
-        let (meta, file) = self.store.get(bucket, key)?;
+        let (meta, file, version) = self.store.get(bucket, key, query.get("versionId")?)?;
         match evaluate(|n| request.header(n), &meta.etag(), meta.modified) {
             Condition::Holds => {}
             Condition::NotModified => {
@@ -206,7 +201,8 @@ impl Service {
             .header("etag", meta.etag())
             .header("last-modified", http_date(meta.modified))
             .header("accept-ranges", "bytes")
-            .header("content-length", length.to_string());
+            .header("content-length", length.to_string())
+            .version(version);
         if range.is_some() {
             r = r.header(
                 "content-range",
@@ -254,9 +250,18 @@ impl Service {
         key: &str,
         part: Option<(&str, u32)>,
     ) -> Result<Response> {
-        let (from_bucket, from_key) =
+        let (from_bucket, from_key, from_version) =
             copy_source(request.header("x-amz-copy-source").unwrap_or_default())?;
-        let from = (from_bucket.as_str(), from_key.as_str());
+        let from = (
+            from_bucket.as_str(),
+            from_key.as_str(),
+            from_version.as_deref(),
+        );
+        // A marker named as the source is the client's mistake, not a method.
+        let refused = |e: S3Error| match e.status {
+            405 => S3Error::invalid_request("The copy source is a delete marker"),
+            _ => e,
+        };
         let range = request.header("x-amz-copy-source-range");
         let directive = request.header("x-amz-metadata-directive");
         // For a copy, every condition that does not hold is a failure.
@@ -267,7 +272,7 @@ impl Service {
                 _ => Err(precondition_failed()),
             }
         };
-        let (root, etag, modified, checksum) = match part {
+        let (root, etag, modified, checksum, version, source_version) = match part {
             Some((id, number)) => {
                 let range = range
                     .map(|h| {
@@ -278,14 +283,17 @@ impl Service {
                     })
                     .map(|r| r.ok_or_else(|| S3Error::invalid_argument("Invalid copy range")))
                     .transpose()?;
-                let info = self
+                let (info, source_version) = self
                     .store
-                    .copy_part(from, range, (bucket, key), id, number, check)?;
+                    .copy_part(from, range, (bucket, key), id, number, check)
+                    .map_err(refused)?;
                 (
                     "CopyPartResult",
                     crate::store::etag(&info.md5, 0),
                     info.modified,
                     info.checksum,
+                    None,
+                    source_version,
                 )
             }
             None => {
@@ -294,7 +302,8 @@ impl Service {
                 }
                 let headers = match directive {
                     None | Some("COPY") => {
-                        if from == (bucket, key) {
+                        // Naming a version makes it a restore.
+                        if from == (bucket, key, None) {
                             return Err(S3Error::invalid_request(
                                 "Copying an object onto itself needs the REPLACE directive",
                             ));
@@ -306,19 +315,24 @@ impl Service {
                         return Err(S3Error::invalid_argument("Unknown metadata directive"));
                     }
                 };
-                let meta = self.store.copy(
-                    from,
-                    (bucket, key),
-                    headers,
-                    request.checksum_algorithm()?,
-                    &request.precondition(),
-                    check,
-                )?;
+                let (meta, made, source_version) = self
+                    .store
+                    .copy(
+                        from,
+                        (bucket, key),
+                        headers,
+                        request.checksum_algorithm()?,
+                        &request.precondition(),
+                        check,
+                    )
+                    .map_err(refused)?;
                 (
                     "CopyObjectResult",
                     meta.etag(),
                     meta.modified,
                     meta.checksum(),
+                    (!made.null).then(|| made.id()),
+                    source_version,
                 )
             }
         };
@@ -332,7 +346,11 @@ impl Service {
                 }
             }
         });
-        Ok(Response::xml(200, xml))
+        let r = Response::xml(200, xml).version(version);
+        Ok(match source_version {
+            Some(v) => r.header("x-amz-copy-source-version-id", v),
+            None => r,
+        })
     }
 }
 
@@ -402,10 +420,13 @@ mod tests {
 
     #[test]
     fn copy_sources() {
-        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string(), None);
         assert_eq!(copy_source("/b/k%3Fx/y").unwrap(), pair("b", "k?x/y"));
-        assert_eq!(copy_source("b/k?versionId=null").unwrap(), pair("b", "k"));
-        for bad in ["b", "/b/", "//k", "b/%zz", "b/k?versionId=7", "b/k?x"] {
+        assert_eq!(
+            copy_source("b/k?versionId=null").unwrap().2.as_deref(),
+            Some("null")
+        );
+        for bad in ["b", "/b/", "//k", "b/%zz", "b/k?versionId=", "b/k?x"] {
             assert!(copy_source(bad).is_err(), "{bad}");
         }
     }

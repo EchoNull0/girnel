@@ -125,7 +125,7 @@ impl Service {
             kind: request.header("x-amz-checksum-type").map(str::to_string),
             precondition: request.precondition(),
         };
-        let meta = self
+        let (meta, version) = self
             .store
             .complete_upload(bucket, key, id, &chosen, &completion)?;
         let xml = Xml::new().root("CompleteMultipartUploadResult", |x| {
@@ -145,7 +145,7 @@ impl Service {
                 x.text("ChecksumType", c.kind());
             }
         });
-        Ok(Response::xml(200, xml))
+        Ok(Response::xml(200, xml).version(version))
     }
 
     pub(super) fn list_parts(&self, bucket: &str, key: &str, query: &Query) -> Result<Response> {

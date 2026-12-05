@@ -283,14 +283,14 @@ impl Store {
     /// object as a part.
     pub fn copy_part(
         &self,
-        from: (&str, &str),
+        from: (&str, &str, Option<&str>),
         range: Option<(u64, u64)>,
         to: (&str, &str),
         id: &str,
         number: u32,
         check: impl FnOnce(&Meta) -> Result<()>,
-    ) -> Result<PartInfo> {
-        let (source, mut file) = self.get(from.0, from.1)?;
+    ) -> Result<(PartInfo, Option<String>)> {
+        let (source, mut file, source_version) = self.get(from.0, from.1, from.2)?;
         check(&source)?;
         let (start, length) = range.unwrap_or((0, source.size));
         if start
@@ -311,7 +311,7 @@ impl Store {
         // Only a copy of the whole source can be checked against its digest.
         let expected = (start == 0 && length == source.size).then_some(source.sha256);
         let stored = self.store_part(to.0, to.1, id, number, &mut payload, expected)?;
-        Ok(stored.0)
+        Ok((stored.0, source_version))
     }
 
     /// Joins the chosen parts into the object and ends the upload.
@@ -322,7 +322,7 @@ impl Store {
         id: &str,
         chosen: &[Chosen],
         completion: &Completion,
-    ) -> Result<Meta> {
+    ) -> Result<(Meta, Option<String>)> {
         if chosen.is_empty() {
             return Err(S3Error::malformed_xml());
         }
@@ -340,9 +340,9 @@ impl Store {
             .collect();
         let (dir, info) = match self.upload(bucket, key, id) {
             Err(e) if e.code == "NoSuchUpload" => {
-                let meta = self.already_completed(bucket, key, &chosen).ok_or(e)?;
-                check_declared(completion, meta.checksum().as_ref())?;
-                return Ok(meta);
+                let done = self.already_completed(bucket, key, &chosen).ok_or(e)?;
+                check_declared(completion, done.0.checksum().as_ref())?;
+                return Ok(done);
             }
             other => other?,
         };
@@ -449,7 +449,7 @@ impl Store {
 
         let objects = self.bucket_dir(bucket).join("objects");
         let doomed = self.temp();
-        {
+        let version = {
             let mut buckets = self.lock();
             let b = buckets
                 .get_mut(bucket)
@@ -458,27 +458,35 @@ impl Store {
             if !dir.join("info").exists() {
                 return Err(no_such_upload());
             }
-            completion.precondition.check(b.objects.get(key))?;
-            fs::rename(&staged.temp.0, objects.join(object_name(key)))?;
-            b.objects.insert(key.to_string(), Entry::from(&meta));
+            completion
+                .precondition
+                .check(b.objects.get(key).and_then(Versions::current))?;
+            let version = self.install(bucket, b, &staged.temp.0, &meta, false)?;
             fs::rename(&dir, &doomed.0)?;
-        }
+            (b.versioning == Versioning::Enabled).then(|| version.id())
+        };
         sync_if_present(&objects)?;
         sync_if_present(&self.uploads_dir(bucket))?;
         fs::remove_dir_all(&doomed.0)?;
-        Ok(meta)
+        Ok((meta, version))
     }
 
     /// A client that lost the answer to a completion asks again: succeed if
     /// the object under `key` is what these parts make.
-    fn already_completed(&self, bucket: &str, key: &str, chosen: &[&Chosen]) -> Option<Meta> {
-        let (meta, _) = self.get(bucket, key).ok()?;
+    fn already_completed(
+        &self,
+        bucket: &str,
+        key: &str,
+        chosen: &[&Chosen],
+    ) -> Option<(Meta, Option<String>)> {
+        let (meta, _, version) = self.get(bucket, key, None).ok()?;
         let mut digests = Md5::new();
         for c in chosen {
             digests.update(unhex(c.etag.trim_matches('"'))?);
         }
         let md5: [u8; 16] = digests.finalize().into();
-        (meta.parts.len() == chosen.len() && meta.md5 == md5).then_some(meta)
+        let version = version.filter(|v| v != "null");
+        (meta.parts.len() == chosen.len() && meta.md5 == md5).then_some((meta, version))
     }
 
     pub fn abort_upload(&self, bucket: &str, key: &str, id: &str) -> Result<()> {

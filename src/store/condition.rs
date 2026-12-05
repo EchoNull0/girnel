@@ -18,6 +18,10 @@ pub struct Precondition {
 }
 
 impl Precondition {
+    pub fn is_empty(&self) -> bool {
+        self.if_match.is_none() && self.if_none_match.is_none()
+    }
+
     pub fn check(&self, current: Option<&Entry>) -> Result<()> {
         let failed = || {
             Err(S3Error::new(
