@@ -128,7 +128,9 @@ Known limits:
 - Completing a multipart upload writes the whole object again, so it needs the
   free space twice for a moment, and a very large one may outlast a client's
   timeout.
-- At most 256 connections are served at once. Headers, and the fields of a form
+- At most 256 connections are served at once, which takes a limit of 1088 open
+  files. The server raises its own limit that far if the hard limit allows, and
+  otherwise serves fewer connections and says so. Headers, and the fields of a form
   before its signature is checked, have 30 seconds to arrive; a request body may
   not pause for more than 60 seconds, nor an answer go untaken for more than 5
   minutes. Nothing else limits what one client can take up.

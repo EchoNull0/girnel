@@ -18,10 +18,15 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
 
 const MAX_CONNECTIONS: usize = 256;
+/// Open files one connection may need: its socket, and what its request has
+/// open at once, with one to spare.
+const FILES_PER_CONNECTION: u64 = 4;
+/// Open files kept for everything else.
+const OTHER_FILES: u64 = 64;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an answer may wait for the client to take any of it. Generous,
@@ -218,6 +223,7 @@ fn plain(status: u16) -> hyper::Response<Reply> {
 
 async fn respond(
     service: Arc<Service>,
+    slot: Arc<OwnedSemaphorePermit>,
     request: hyper::Request<Incoming>,
 ) -> hyper::Response<Reply> {
     let (head, body) = request.into_parts();
@@ -264,6 +270,7 @@ async fn respond(
     let result = tokio::task::spawn_blocking(move || {
         let mut reader = reader;
         let response = service.handle(&request, &mut reader);
+        drop(slot);
         (response, reader.body)
     })
     .await;
@@ -307,8 +314,47 @@ fn finish(
     out
 }
 
+/// Raises the limit on open files towards what `wanted` asks for, as far as the
+/// hard limit lets it, and returns the limit then in force. The usual 256 of
+/// macOS would otherwise run out well before the connections do.
+fn open_files(wanted: u64) -> io::Result<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid place for the call to write to.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if limit.rlim_cur >= wanted {
+        return Ok(limit.rlim_cur);
+    }
+    let raised = libc::rlimit {
+        rlim_cur: wanted.min(limit.rlim_max),
+        rlim_max: limit.rlim_max,
+    };
+    // SAFETY: `raised` is a valid limit for the call to read.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+        return Ok(limit.rlim_cur);
+    }
+    Ok(raised.rlim_cur)
+}
+
+/// How many connections can be served with `files` open files.
+fn connections(files: u64) -> usize {
+    let fit = files.saturating_sub(OTHER_FILES) / FILES_PER_CONNECTION;
+    usize::try_from(fit).map_or(MAX_CONNECTIONS, |n| n.clamp(1, MAX_CONNECTIONS))
+}
+
 pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let files = open_files(OTHER_FILES + FILES_PER_CONNECTION * MAX_CONNECTIONS as u64)?;
+    let most = connections(files);
+    if most < MAX_CONNECTIONS {
+        eprintln!(
+            "girnel: only {files} files may be open; serving at most {most} connections at once"
+        );
+    }
+    let slots = Arc::new(Semaphore::new(most));
     loop {
         let slot = slots
             .clone()
@@ -325,10 +371,15 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
         };
         let _ = stream.set_nodelay(true);
         let service = service.clone();
+        // Held by the connection and by each request being handled, which goes
+        // on, with its files open, if the client leaves in the middle of it.
+        let slot = Arc::new(slot);
         tokio::spawn(async move {
+            let held = slot.clone();
             let handler = service_fn(move |request| {
                 let service = service.clone();
-                async move { Ok::<_, std::convert::Infallible>(respond(service, request).await) }
+                let held = held.clone();
+                async move { Ok::<_, std::convert::Infallible>(respond(service, held, request).await) }
             });
             // Errors here are clients going away or speaking nonsense.
             let _ = hyper::server::conn::http1::Builder::new()
@@ -348,6 +399,15 @@ pub async fn serve(listener: TcpListener, service: Arc<Service>) -> io::Result<(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn connections_fit_the_open_files() {
+        assert_eq!(connections(0), 1);
+        assert_eq!(connections(256), 48);
+        assert_eq!(connections(1087), 255);
+        assert_eq!(connections(1088), 256);
+        assert_eq!(connections(u64::MAX), 256);
+    }
 
     #[test]
     fn writing_gives_up_on_a_reader_that_stops() {
