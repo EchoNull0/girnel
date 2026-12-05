@@ -60,6 +60,8 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub content: Content,
+    /// The request carried a signature that holds, whatever the answer says.
+    pub signed: bool,
 }
 
 impl Response {
@@ -68,6 +70,7 @@ impl Response {
             status,
             headers: Vec::new(),
             content: Content::Empty,
+            signed: false,
         }
     }
     fn header(mut self, name: &str, value: impl Into<String>) -> Response {
@@ -245,8 +248,11 @@ impl Request {
 
 impl Service {
     pub fn handle<R: BufRead>(&self, request: &Request, body: R) -> Response {
-        let result = self.route(request, body);
-        self.answer(request, result)
+        let mut signed = false;
+        let result = self.route(request, body, &mut signed);
+        let mut response = self.answer(request, result);
+        response.signed = signed;
+        response
     }
 
     /// The answer to a request that is refused before it is looked at.
@@ -281,7 +287,12 @@ impl Service {
         response.header("server", "girnel")
     }
 
-    fn route<R: BufRead>(&self, request: &Request, body: R) -> Result<Response> {
+    fn route<R: BufRead>(
+        &self,
+        request: &Request,
+        body: R,
+        verified: &mut bool,
+    ) -> Result<Response> {
         let path = percent_decode(&request.path)
             .ok_or_else(|| S3Error::new(400, "InvalidURI", "Bad percent-encoding"))?;
         if request.method == "OPTIONS" {
@@ -311,7 +322,7 @@ impl Service {
                 request.refuse_unsupported(false, &query)?;
                 let boundary = crate::form::boundary(kind).ok_or_else(crate::form::malformed)?;
                 let bucket = String::from_utf8_lossy(bucket);
-                return self.post_form(request, &bucket, boundary, body);
+                return self.post_form(request, &bucket, boundary, body, verified);
             }
         }
         let signed = Signed {
@@ -321,6 +332,7 @@ impl Service {
             headers: &request.headers,
         };
         let context = auth::verify(&signed, &self.credentials, (now_ms() / 1000) as i64)?;
+        *verified = true;
         if query.has("X-Amz-Algorithm") {
             query
                 .0

@@ -288,6 +288,7 @@ impl Service {
         bucket: &str,
         boundary: &str,
         body: R,
+        verified: &mut bool,
     ) -> Result<Response> {
         let mut budget = MAX_FIELDS;
         // Until the signature is checked, anyone may be sending this.
@@ -330,6 +331,7 @@ impl Service {
             fields.require("x-amz-date")?,
             fields.require("x-amz-signature")?,
         )?;
+        *verified = true;
         form.take_time();
         let document = base64_decode(encoded)
             .and_then(|d| String::from_utf8(d).ok())

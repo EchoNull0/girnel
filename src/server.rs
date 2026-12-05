@@ -42,20 +42,25 @@ const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LEFTOVER_BYTES: u64 = 256 << 20;
 const LEFTOVER_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_CHUNK: usize = 128 * 1024;
-/// How long a connection with nothing in progress is left alone, when all places
-/// are taken and another client waits for one.
-const IDLE_GRACE: Duration = Duration::from_secs(5);
+/// How long a connection with nothing in progress, or one that may be anyone's,
+/// is left alone when all places are taken and another client waits for one.
+const GRACE: Duration = Duration::from_secs(5);
 /// How long requests in progress may take to finish once asked to stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a connection is doing, to tell which one can be closed to make room.
 struct Activity {
     state: Mutex<State>,
-    /// Asks the connection to close, if it is still idle.
+    /// Asks the connection to close, if it may still be closed to make room.
     close: Notify,
 }
 
 struct State {
+    opened: Instant,
+    /// A request has come with a signature that holds.
+    known: bool,
+    /// A request is being worked on, and its answer is not yet made.
+    handling: bool,
     /// A request is being handled, or its answer handed over.
     answering: bool,
     /// The end of an answer may still be waiting to be written.
@@ -70,6 +75,9 @@ impl Activity {
     fn new() -> Self {
         Activity {
             state: Mutex::new(State {
+                opened: Instant::now(),
+                known: false,
+                handling: false,
                 answering: false,
                 unflushed: false,
                 discarding: false,
@@ -90,8 +98,33 @@ impl Activity {
         (!s.answering && !s.unflushed && !s.discarding).then_some(s.since)
     }
 
+    /// Since when it has been open, if it has never shown a valid signature
+    /// and no request of it is being worked on: it may be anyone's.
+    fn stranger_since(&self) -> Option<Instant> {
+        let s = self.state();
+        (!s.known && !s.handling).then_some(s.opened)
+    }
+
+    /// Whether it may be closed to make room: it has nothing in progress, or it
+    /// is a stranger's and has had its time.
+    fn may_close(&self) -> bool {
+        self.idle_since().is_some()
+            || self
+                .stranger_since()
+                .is_some_and(|opened| opened.elapsed() >= GRACE)
+    }
+
     fn asked(&self) {
-        self.state().answering = true;
+        let mut s = self.state();
+        s.answering = true;
+        s.handling = true;
+    }
+
+    /// The answer to a request is made; `signed` if its signature held.
+    fn handled(&self, signed: bool) {
+        let mut s = self.state();
+        s.handling = false;
+        s.known |= signed;
     }
 
     fn answered(&self) {
@@ -116,21 +149,27 @@ impl Activity {
     }
 }
 
-/// Asks the connection that has been idle longest, and for long enough, to close.
+/// Asks a connection to close: the one that has been idle longest, and for long
+/// enough. With none, the oldest of those that never showed a valid signature,
+/// so that someone without the key cannot keep every place by leaving answers
+/// unread, going on with a refused upload, or asking again before it is idle.
 fn make_room(connections: &[Weak<Activity>]) {
-    let longest = connections
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter_map(|c| c.idle_since().map(|since| (since, c)))
-        .filter(|(since, _)| since.elapsed() >= IDLE_GRACE)
-        .min_by_key(|(since, _)| *since);
-    if let Some((_, connection)) = longest {
+    let open: Vec<_> = connections.iter().filter_map(Weak::upgrade).collect();
+    let longest = |since: fn(&Activity) -> Option<Instant>| {
+        open.iter()
+            .filter_map(|c| since(c).map(|since| (since, c)))
+            .filter(|(since, _)| since.elapsed() >= GRACE)
+            .min_by_key(|(since, _)| *since)
+    };
+    if let Some((_, connection)) =
+        longest(Activity::idle_since).or_else(|| longest(Activity::stranger_since))
+    {
         connection.close.notify_one();
     }
 }
 
-/// Serves a connection until it ends, until it is asked to make room and has
-/// nothing in progress, or, once the server is stopping, until what it has in
+/// Serves a connection until it ends, until it is asked to make room and may
+/// still be closed for that, or, once the server is stopping, until what it has in
 /// progress is done.
 async fn serve_one<S>(
     connection: Connection<TokioIo<Impatient<TcpStream>>, S>,
@@ -146,7 +185,7 @@ async fn serve_one<S>(
             _ = &mut connection => return,
             () = activity.close.notified() => {
                 // It may have got a request since it was chosen.
-                if activity.idle_since().is_some() {
+                if activity.may_close() {
                     return;
                 }
             }
@@ -411,6 +450,7 @@ async fn respond(
     if let Some(name) = unreadable {
         let error = S3Error::invalid_argument(format!("The value of header {name} is not UTF-8"));
         let response = service.refuse(&request, error);
+        activity.handled(false);
         return finish(response, body, &activity, expects, empty, expects);
     }
     let wanted = Arc::new(AtomicBool::new(false));
@@ -428,8 +468,10 @@ async fn respond(
     })
     .await;
     let Ok((response, body)) = result else {
+        activity.handled(false);
         return plain(500);
     };
+    activity.handled(response.signed);
     // A body that waits for a `100 Continue` that never went out stays unsent.
     let unsent = expects && !wanted.load(Ordering::Relaxed);
     finish(response, body, &activity, expects, empty, unsent)
@@ -661,6 +703,24 @@ mod tests {
         assert!(activity.idle_since().is_none());
         activity.discarding(false);
         assert!(activity.idle_since().is_some());
+    }
+
+    #[test]
+    fn a_stranger_is_one_that_never_showed_a_signature() {
+        let activity = Activity::new();
+        assert!(activity.stranger_since().is_some());
+        activity.asked();
+        assert!(activity.stranger_since().is_none());
+        activity.handled(false);
+        // Its refusal waits to be read, but it is still anyone's.
+        assert!(activity.idle_since().is_none());
+        assert!(activity.stranger_since().is_some());
+        activity.asked();
+        activity.handled(true);
+        assert!(activity.stranger_since().is_none());
+        activity.asked();
+        activity.handled(false);
+        assert!(activity.stranger_since().is_none());
     }
 
     #[test]

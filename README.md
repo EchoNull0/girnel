@@ -137,11 +137,16 @@ Known limits:
   files. The server raises its own limit that far if the hard limit allows, and
   otherwise serves fewer connections and says so. When all are taken and another
   client waits, the connection that has had no request in progress for longest,
-  and for 5 seconds at least, is closed. Headers, and the fields of a form
-  before its signature is checked, have 30 seconds to arrive; a request body may
-  not pause for more than 60 seconds, nor an answer go untaken for more than 5
-  minutes. Nothing else limits what one client can take up: one that keeps
-  every connection busy keeps everyone else out.
+  and for 5 seconds at least, is closed. With none to close, so is the oldest, 5
+  seconds old at least, that has never sent a request with a valid signature and
+  has none being worked on: without the key one cannot keep every place by
+  leaving answers unread, stalling a refused upload or asking again and again.
+  Under that pressure such a client may lose a refusal it had not read. Headers,
+  and the fields of a form before its signature is checked, have 30 seconds to
+  arrive; a request body may not pause for more than 60 seconds, nor an answer
+  go untaken for more than 5 minutes. Nothing else limits what one client can
+  take up: one with the key, or with a presigned URL, that keeps every
+  connection busy keeps everyone else out.
 - Up to 1024 connections may wait to be accepted, or as many as the system
   allows if that is fewer: `net.core.somaxconn` on Linux, `kern.ipc.somaxconn`
   (128 unless raised) on macOS. Beyond that new clients are not answered and try
