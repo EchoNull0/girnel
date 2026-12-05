@@ -3,6 +3,7 @@
 //! Anything a request asks for that is not implemented is answered with
 //! `NotImplemented`; silently ignoring it could lose data or weaken a guarantee.
 
+mod lifecycle;
 mod lock;
 mod multipart;
 mod transfer;
@@ -374,6 +375,11 @@ impl Service {
                 self.require(bucket)?;
                 self.put_lock_config(bucket, &read_small(payload()?)?)
             }
+            "PUT" if query.has("lifecycle") => {
+                query.only(&["lifecycle"])?;
+                self.require(bucket)?;
+                self.put_lifecycle(bucket, &read_small(payload()?)?)
+            }
             "PUT" => {
                 query.only(&[])?;
                 // The only content is a region constraint, which has no effect.
@@ -393,6 +399,11 @@ impl Service {
                     other => other?,
                 }
                 Ok(Response::new(200).header("location", format!("/{bucket}")))
+            }
+            "DELETE" if query.has("lifecycle") => {
+                query.only(&["lifecycle"])?;
+                self.store.set_lifecycle(bucket, Vec::new())?;
+                Ok(Response::new(204))
             }
             "DELETE" => {
                 query.only(&[])?;
@@ -419,6 +430,10 @@ impl Service {
             "GET" if query.has("object-lock") => {
                 query.only(&["object-lock"])?;
                 self.get_lock_config(bucket)
+            }
+            "GET" if query.has("lifecycle") => {
+                query.only(&["lifecycle"])?;
+                self.get_lifecycle(bucket)
             }
             "GET" if query.has("versions") => self.list_versions(bucket, query),
             "GET" if query.has("uploads") => self.list_uploads(bucket, query),
@@ -514,7 +529,10 @@ impl Service {
                         (meta.etag(), digests)
                     }
                 };
-                let r = Response::new(200).header("etag", etag).version(version);
+                let mut r = Response::new(200).header("etag", etag).version(version);
+                if part.is_none() {
+                    r = self.expiration(r, bucket, key);
+                }
                 Ok(match digests.checksum.filter(|_| asked) {
                     Some(c) => r.checksum(&c),
                     None => r,

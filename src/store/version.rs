@@ -145,6 +145,11 @@ impl Versions {
         self.latest().filter(|v| !v.marker).map(|v| &v.entry)
     }
 
+    /// Oldest first.
+    pub(super) fn all(&self) -> &[Version] {
+        &self.0
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -465,6 +470,21 @@ impl Store {
         bypass: bool,
         precondition: &Precondition,
     ) -> Result<Deleted> {
+        let done = self.delete_if(bucket, key, id, bypass, precondition, &|_| true)?;
+        Ok(done.unwrap_or_default())
+    }
+
+    /// `delete`, doing nothing and returning `None` unless `still` holds of
+    /// the bucket in one step with the change.
+    pub(super) fn delete_if(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: Option<&str>,
+        bypass: bool,
+        precondition: &Precondition,
+        still: &dyn Fn(&Bucket) -> bool,
+    ) -> Result<Option<Deleted>> {
         let objects = self.bucket_dir(bucket).join("objects");
         let mut marker: Option<(Staged, Meta)> = None;
         let mut removed = None;
@@ -473,6 +493,9 @@ impl Store {
             let b = buckets
                 .get_mut(bucket)
                 .ok_or_else(S3Error::no_such_bucket)?;
+            if !still(b) {
+                return Ok(None);
+            }
             let versions = b.objects.get(key);
             if id.is_none() && b.versioning != Versioning::Never {
                 if let Some(latest) = versions.and_then(Versions::latest) {
@@ -528,7 +551,7 @@ impl Store {
         {
             eprintln!("girnel: cannot remove the lock record of {name}: {e}");
         }
-        Ok(done)
+        Ok(Some(done))
     }
 
     fn stage_marker(&self, key: &str) -> Result<(Staged, Meta)> {

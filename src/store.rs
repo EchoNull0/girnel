@@ -10,6 +10,7 @@
 //! DIR/buckets/NAME/uploads/ID/  multipart uploads in progress
 //! DIR/buckets/NAME/object-lock  present if the bucket has object lock
 //! DIR/buckets/NAME/locks/       changed retentions and holds (see `lock`)
+//! DIR/buckets/NAME/lifecycle    lifecycle rules, if any (see `lifecycle`)
 //! ```
 //!
 //! An object file is the data followed by its metadata and a fixed footer, so
@@ -18,12 +19,14 @@
 //! Everything is flushed before a request is answered.
 
 mod condition;
+mod lifecycle;
 mod lock;
 mod multipart;
 mod verify;
 mod version;
 
 pub use condition::{Precondition, etag_listed};
+pub use lifecycle::{Clock, DAY, Expiration, Form, Noncurrent, Rule, Scope, Swept};
 pub use lock::{LockConfig, ObjectLock, Period, Retention, RetentionMode};
 
 pub use multipart::{Chosen, Completion, MAX_PARTS, PartInfo, Upload, UploadChecksum};
@@ -224,6 +227,8 @@ struct Bucket {
     created: u64,
     versioning: Versioning,
     lock: Option<LockConfig>,
+    /// Empty if the bucket has no lifecycle.
+    lifecycle: Vec<Rule>,
     objects: BTreeMap<String, Versions>,
 }
 
@@ -242,6 +247,8 @@ pub struct Store {
     next_tmp: AtomicU64,
     /// The sequence number of the newest version.
     sequence: AtomicU64,
+    /// What a day of a lifecycle rule is.
+    clock: Clock,
     /// Held for the life of the store: one process per directory.
     _lock: File,
 }
@@ -312,8 +319,14 @@ impl Store {
             buckets: Mutex::new(buckets),
             next_tmp: AtomicU64::new(0),
             sequence: AtomicU64::new(sequence),
+            clock: Clock::default(),
             _lock: lock,
         })
+    }
+
+    /// Changes the length of a lifecycle day, for tests.
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Bucket>> {
@@ -387,6 +400,7 @@ impl Store {
                 created,
                 versioning,
                 lock: locked.then(LockConfig::default),
+                lifecycle: Vec::new(),
                 objects: BTreeMap::new(),
             },
         );
@@ -595,6 +609,7 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         created,
         versioning,
         lock,
+        lifecycle: lifecycle::read(dir)?,
         objects,
     })
 }

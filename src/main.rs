@@ -1,19 +1,24 @@
 use girnel::auth::Credentials;
 use girnel::s3::Service;
-use girnel::store::Store;
+use girnel::store::{Clock, Store};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
-const USAGE: &str = "usage: girnel serve DIR [--listen ADDRESS:PORT]
+const USAGE: &str = "usage: girnel serve DIR [--listen ADDRESS:PORT] [--test-lifecycle-day SECONDS]
        girnel scrub DIR
 
 Serves the S3 API for the data directory DIR (default address 127.0.0.1:9000).
 Credentials come from GIRNEL_ACCESS_KEY and GIRNEL_SECRET_KEY; without them they
 are generated once and kept in DIR/credentials.
+
+Lifecycle rules are applied every hour, the first time a minute after start.
+--test-lifecycle-day makes a day of the rules last that many seconds, so that
+they DELETE DATA early. It is for tests only.
 
 scrub reads and checks everything stored in DIR, changing nothing; stop the
 server first. It exits with status 1 if it finds damage.";
@@ -61,12 +66,39 @@ fn credentials(dir: &Path) -> io::Result<Credentials> {
     }
 }
 
-fn run(dir: PathBuf, listen: String) -> io::Result<()> {
-    let store = Store::open(&dir)?;
+/// Applies lifecycle rules from time to time, for as long as the process runs.
+fn sweeper(service: Arc<Service>, first: Duration, every: Duration) {
+    std::thread::spawn(move || {
+        let mut wait = first;
+        loop {
+            std::thread::sleep(wait);
+            wait = every;
+            let done = service.store.sweep(girnel::util::now_ms());
+            if !done.is_empty() {
+                eprintln!(
+                    "girnel: lifecycle expired {} objects, removed {} versions and markers, \
+                     aborted {} uploads, failed {} times",
+                    done.expired, done.removed, done.aborted, done.failed
+                );
+            }
+        }
+    });
+}
+
+fn run(dir: PathBuf, listen: String, test_day: Option<u64>) -> io::Result<()> {
+    let mut store = Store::open(&dir)?;
+    let (mut first, mut every) = (Duration::from_secs(60), Duration::from_secs(60 * 60));
+    if let Some(seconds) = test_day {
+        store.set_clock(Clock::hurried(seconds.saturating_mul(1000)));
+        first = Duration::from_millis(seconds.saturating_mul(100).clamp(100, 60_000));
+        every = first;
+        eprintln!("girnel: TEST MODE: a lifecycle day lasts {seconds} seconds");
+    }
     let service = Arc::new(Service {
         store,
         credentials: credentials(&dir)?,
     });
+    sweeper(Arc::clone(&service), first, every);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -106,16 +138,31 @@ fn scrub(dir: &Path) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (dir, listen) = match args[..] {
-        ["scrub", dir] => return scrub(Path::new(dir)),
-        ["serve", dir] => (dir, "127.0.0.1:9000"),
-        ["serve", dir, "--listen", listen] => (dir, listen),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+    let usage = || {
+        eprintln!("{USAGE}");
+        ExitCode::from(2)
     };
-    match run(dir.into(), listen.to_string()) {
+    let (dir, mut options) = match args[..] {
+        ["scrub", dir] => return scrub(Path::new(dir)),
+        ["serve", dir, ref options @ ..] => (dir, options),
+        _ => return usage(),
+    };
+    let (mut listen, mut test_day) = ("127.0.0.1:9000", None);
+    while let [name, value, rest @ ..] = options {
+        match *name {
+            "--listen" => listen = value,
+            "--test-lifecycle-day" => match value.parse::<u64>() {
+                Ok(n) if n > 0 => test_day = Some(n),
+                _ => return usage(),
+            },
+            _ => return usage(),
+        }
+        options = rest;
+    }
+    if !options.is_empty() {
+        return usage();
+    }
+    match run(dir.into(), listen.to_string(), test_day) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("girnel: {e}");

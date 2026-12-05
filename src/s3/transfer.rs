@@ -155,7 +155,8 @@ impl Service {
         let mut allowed = vec!["versionId", "partNumber"];
         allowed.extend(OVERRIDES);
         query.only(&allowed)?;
-        let (meta, file, version) = self.store.get(bucket, key, query.get("versionId")?)?;
+        let named = query.get("versionId")?;
+        let (meta, file, version) = self.store.get(bucket, key, named)?;
         let lock = match self.store.lock_config(bucket)? {
             None => None,
             Some(_) => Some(self.store.object_lock(bucket, key, version.as_deref())?.0),
@@ -209,6 +210,10 @@ impl Service {
             .version(version);
         if let Some(lock) = lock {
             r = super::lock::describe_lock(r, lock);
+        }
+        // Said of the current object; a named version may be another one.
+        if named.is_none() {
+            r = self.expiration(r, bucket, key);
         }
         if range.is_some() {
             r = r.header(

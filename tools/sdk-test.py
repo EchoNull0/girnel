@@ -20,10 +20,10 @@ def free_port():
 
 
 class Server:
-    def __init__(self, binary, data):
+    def __init__(self, binary, data, *options):
         self.port = free_port()
         self.proc = subprocess.Popen(
-            [binary, "serve", data, "--listen", "127.0.0.1:%d" % self.port], env=ENV)
+            [binary, "serve", data, "--listen", "127.0.0.1:%d" % self.port, *options], env=ENV)
         for _ in range(200):
             with socket.socket() as s:
                 if s.connect_ex(("127.0.0.1", self.port)) == 0:
@@ -453,6 +453,71 @@ def damage(binary, data):
     assert status == 1 and "2 objects" in out and "2 damaged" in out, (status, out)
 
 
+def lifecycle(binary):
+    """Rules are applied by the running server, on a clock where a day is a second."""
+    data = tempfile.mkdtemp(prefix="girnel-lifecycle-")
+    server = Server(binary, data, "--test-lifecycle-day", "1")
+    try:
+        s3 = server.client()
+        b = {"Bucket": "aging"}
+        s3.create_bucket(**b)
+        expect("NoSuchLifecycleConfiguration", s3.get_bucket_lifecycle_configuration, **b)
+        rules = [
+            {"ID": "logs", "Status": "Enabled", "Filter": {"Prefix": "logs/"},
+             "Expiration": {"Days": 3}},
+            {"ID": "parts", "Status": "Enabled", "Filter": {},
+             "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 3}},
+        ]
+        s3.put_bucket_lifecycle_configuration(LifecycleConfiguration={"Rules": rules}, **b)
+        assert s3.get_bucket_lifecycle_configuration(**b)["Rules"] == rules
+        expect("NotImplemented", s3.put_bucket_lifecycle_configuration,
+               LifecycleConfiguration={"Rules": [
+                   {"ID": "t", "Status": "Enabled", "Filter": {"Tag": {"Key": "a", "Value": "b"}},
+                    "Expiration": {"Days": 1}}]}, **b)
+        assert 'rule-id="logs"' in s3.put_object(Key="logs/a", Body=b"x", **b)["Expiration"]
+        assert "Expiration" not in s3.put_object(Key="kept", Body=b"x", **b)
+        s3.create_multipart_upload(Key="left", **b)
+        # The rules outlive the process.
+        server.stop()
+        server = Server(binary, data, "--test-lifecycle-day", "1")
+        s3 = server.client()
+        assert s3.get_bucket_lifecycle_configuration(**b)["Rules"] == rules
+
+        def settled():
+            keys = [o["Key"] for o in s3.list_objects_v2(**b).get("Contents", [])]
+            return keys == ["kept"] and not s3.list_multipart_uploads(**b).get("Uploads")
+
+        wait_for(settled)
+        s3.delete_bucket_lifecycle(**b)
+        expect("NoSuchLifecycleConfiguration", s3.get_bucket_lifecycle_configuration, **b)
+
+        # With versions: expiry hides, old versions go, and last the marker.
+        s3.put_bucket_versioning(VersioningConfiguration={"Status": "Enabled"}, **b)
+        s3.put_object(Key="kept", Body=b"newer", **b)
+        s3.put_bucket_lifecycle_configuration(LifecycleConfiguration={"Rules": [
+            {"ID": "all", "Status": "Enabled", "Filter": {}, "Expiration": {"Days": 1},
+             "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}]}, **b)
+
+        def gone():
+            r = s3.list_object_versions(**b)
+            return "Versions" not in r and "DeleteMarkers" not in r
+
+        wait_for(gone)
+        s3.delete_bucket(**b)
+        server.stop()
+        assert scrub(binary, data)[0] == 0
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def wait_for(done, seconds=15):
+    end = time.time() + seconds
+    while not done():
+        assert time.time() < end, "waited %d s in vain" % seconds
+        time.sleep(0.2)
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     data = tempfile.mkdtemp(prefix="girnel-sdk-")
@@ -559,6 +624,7 @@ def main():
         server.stop()
         assert scrub(binary, data)[0] == 0
         damage(binary, data)
+        lifecycle(binary)
         print("sdk test: ok")
     finally:
         server.stop()

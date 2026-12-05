@@ -25,6 +25,11 @@ def config(port, out):
     for name in ("access_key", "secret_key"):
         value = re.search(r"^%s = (.*)$" % name, main, re.M).group(1)
         text = re.sub(r"^%s = .*$" % name, lambda m: "%s = %s" % (name, value), text, flags=re.M)
+    # Lifecycle tests: the length of a rule's day, which the server is told too
+    # (--test-lifecycle-day 2). The tests of the x-amz-expiration header expect
+    # real days and fail on such a server.
+    text, n = re.subn(r"^#lc_debug_interval = .*$", "lc_debug_interval = 2", text, flags=re.M)
+    assert n == 1
     path = os.path.join(out, "s3tests.conf")
     open(path, "w").write(text)
     return path
@@ -67,7 +72,7 @@ def main():
                    NO_PROXY="localhost,127.0.0.1", no_proxy="localhost,127.0.0.1")
         with open(os.path.join(out, "pytest.log"), "w") as plog:
             subprocess.run([PYTHON, "-m", "pytest", "s3tests/functional/test_s3.py", "-q",
-                            "-p", "no:cacheprovider", "--timeout=20", "--junitxml=" + xml]
+                            "-p", "no:cacheprovider", "--timeout=40", "--junitxml=" + xml]
                            + os.environ.get("PYTEST_ARGS", "").split("|") * bool(os.environ.get("PYTEST_ARGS")),
                            cwd=SUITE, env=env, stdout=plog, stderr=plog)
     finally:

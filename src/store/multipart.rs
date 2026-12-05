@@ -498,15 +498,30 @@ impl Store {
     }
 
     pub fn abort_upload(&self, bucket: &str, key: &str, id: &str) -> Result<()> {
+        self.abort_upload_if(bucket, key, id, |_| true).map(|_| ())
+    }
+
+    /// `abort_upload`, doing nothing unless `still` holds of the bucket in one
+    /// step with the change. Whether the upload was aborted.
+    pub(super) fn abort_upload_if(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        still: impl FnOnce(&Bucket) -> bool,
+    ) -> Result<bool> {
         let (dir, _) = self.upload(bucket, key, id)?;
         let doomed = self.temp();
         {
-            let _guard = self.lock();
+            let buckets = self.lock();
+            if !still(buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?) {
+                return Ok(false);
+            }
             fs::rename(&dir, &doomed.0).map_err(|e| missing(e, no_such_upload()))?;
         }
         sync_if_present(&self.uploads_dir(bucket))?;
         fs::remove_dir_all(&doomed.0)?;
-        Ok(())
+        Ok(true)
     }
 
     /// The parts uploaded so far, by number.

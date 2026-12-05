@@ -40,15 +40,38 @@ TLS proxy in front.
   upload or afterwards. A governance retention is lifted by any request that
   sends `x-amz-bypass-governance-retention`, as the one account may do
   everything; a compliance retention and a legal hold are not.
+- Lifecycle rules: expiry of objects after days or from a date, expiry of
+  noncurrent versions (keeping some newer ones if asked), removal of delete
+  markers that hide nothing, and aborting unfinished multipart uploads, chosen
+  by key prefix and object size. `x-amz-expiration` is sent on puts and reads
+  of current objects. See below.
 - Reading a whole object checks it against its SHA-256. Damaged data is never
   delivered as a complete answer: objects up to 1 MiB give an error, larger ones
   are cut off before the end.
 - `girnel scrub ./data` reads and checks every stored byte, changing nothing.
 
-Not yet: MFA delete, lifecycle, ACLs, policies, tagging,
-encryption, CORS, browser form uploads, Signature Version 2, conditions on size
+Not yet: MFA delete, ACLs, policies, tagging (and so lifecycle rules by tag),
+storage classes (and so lifecycle transitions), encryption, CORS, browser form uploads, Signature Version 2, conditions on size
 or modification time of a deletion. A request that asks for one of these gets
 `501 NotImplemented` rather than being half obeyed.
+
+## Lifecycle rules
+
+Rules delete data without being asked again, so:
+
+- A configuration with anything the server does not understand is refused as a
+  whole.
+- As in S3, an object is due at the midnight (UTC) after it has reached its
+  age. The server applies the rules a minute after it starts and then every
+  hour, judging by the clock of the machine: a clock set far ahead expires
+  things early.
+- In a bucket without versioning an expired object is gone. In a versioned one
+  it gets a delete marker and stays as a noncurrent version; in a suspended one
+  the marker takes the place of the `null` version.
+- Object lock holds: a locked version is not removed.
+
+`--test-lifecycle-day SECONDS` shortens a day of the rules, to test them. It
+deletes data early; do not use it on data you want.
 
 ## Storage
 
@@ -69,7 +92,8 @@ Known limits:
 - Completing a multipart upload writes the whole object again, so it needs the
   free space twice for a moment, and a very large one may outlast a client's
   timeout.
-- Unfinished multipart uploads and old versions stay until they are deleted.
+- Unfinished multipart uploads and old versions stay until they are deleted,
+  unless a lifecycle rule says otherwise.
 - The on-disk format may still change without a migration.
 - One account, no TLS, the whole key index in memory.
 - Killing the server in the middle of writes is tested; resistance to power loss
@@ -90,13 +114,14 @@ test found this.
     cargo test                                  # includes AWS's documented signature examples
     python3 tools/sdk-test.py target/release/girnel      # needs boto3; all checksums with boto3[crt]
     python3 tools/crash-test.py target/release/girnel    # kills a busy server 30 times; needs boto3
-    python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100
+    python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
 
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top
 of the script for what it needs. Set `GIRNEL_ACCESS_KEY` and `GIRNEL_SECRET_KEY` to
 the `[s3 main]` values of its `s3tests.conf.SAMPLE`. Of 838 tests in
-`test_s3.py`, 308 pass today; the names are in `tools/s3tests-passing.txt`, and
-losing one of them is an error. Most of the rest exercise features listed above
+`test_s3.py`, 332 pass today; the names are in `tools/s3tests-passing.txt`, and
+losing one of them is an error. (Two more, of the `x-amz-expiration` header, pass
+on a server with days of normal length.) Most of the rest exercise features listed above
 as missing.
 
 Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
