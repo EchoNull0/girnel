@@ -1,10 +1,10 @@
-//! Object tagging.
+//! Tagging of objects and buckets.
 
 use super::*;
 use crate::store::{Tags, invalid_tag};
 
 /// `<Tagging><TagSet><Tag><Key/><Value/></Tag></TagSet></Tagging>`.
-fn parse(body: &[u8]) -> Result<Tags> {
+fn parse(body: &[u8]) -> Result<Vec<(String, String)>> {
     let body = std::str::from_utf8(body).map_err(|_| S3Error::malformed_xml())?;
     let document = roxmltree::Document::parse(body).map_err(|_| S3Error::malformed_xml())?;
     let root = document.root_element();
@@ -18,12 +18,17 @@ fn parse(body: &[u8]) -> Result<Tags> {
     if set.tag_name().name() != "TagSet" {
         return Err(S3Error::malformed_xml());
     }
-    let pairs = set
-        .children()
-        .filter(|n| n.is_element())
-        .map(tag)
-        .collect::<Result<Vec<_>>>()?;
-    Tags::new(pairs)
+    set.children().filter(|n| n.is_element()).map(tag).collect()
+}
+
+fn document(tags: &Tags) -> Response {
+    // By key, as Ceph answers.
+    let mut pairs = tags.pairs().to_vec();
+    pairs.sort();
+    let xml = Xml::new().root("Tagging", |x| {
+        x.element("TagSet", |x| write_tags(x, &pairs));
+    });
+    Response::xml(200, xml)
 }
 
 /// `<Tag>`, as in a tagging document or a lifecycle filter.
@@ -93,6 +98,24 @@ pub(super) fn of_copy(request: &Request) -> Result<Option<Tags>> {
 }
 
 impl Service {
+    pub(super) fn get_bucket_tags(&self, bucket: &str) -> Result<Response> {
+        let tags = self.store.bucket_tags(bucket)?;
+        if tags.is_empty() {
+            return Err(S3Error::new(
+                404,
+                "NoSuchTagSet",
+                "The TagSet does not exist",
+            ));
+        }
+        Ok(document(&tags))
+    }
+
+    pub(super) fn put_bucket_tags(&self, bucket: &str, body: &[u8]) -> Result<Response> {
+        let tags = Tags::of_bucket(parse(body)?)?;
+        self.store.set_bucket_tags(bucket, tags)?;
+        Ok(Response::new(204))
+    }
+
     /// `?tagging` of an object.
     pub(super) fn object_tagging<R: BufRead>(
         &self,
@@ -107,16 +130,10 @@ impl Service {
         match request.method.as_str() {
             "GET" => {
                 let (tags, version) = self.store.tags(bucket, key, id)?;
-                // By key, as Ceph answers.
-                let mut pairs = tags.pairs().to_vec();
-                pairs.sort();
-                let xml = Xml::new().root("Tagging", |x| {
-                    x.element("TagSet", |x| write_tags(x, &pairs));
-                });
-                Ok(Response::xml(200, xml).version(version))
+                Ok(document(&tags).version(version))
             }
             "PUT" => {
-                let tags = parse(&read_small(payload()?)?)?;
+                let tags = Tags::new(parse(&read_small(payload()?)?)?)?;
                 let version = self.store.set_tags(bucket, key, id, tags)?;
                 Ok(Response::new(200).version(version))
             }
@@ -137,7 +154,7 @@ mod tests {
     fn documents() {
         let ok = b"<Tagging><TagSet><Tag><Key>a</Key><Value/></Tag>\
             <Tag><Value>x &amp; y</Value><Key>b</Key></Tag></TagSet></Tagging>";
-        let tags = parse(ok).unwrap();
+        let tags = Tags::new(parse(ok).unwrap()).unwrap();
         assert_eq!(
             tags.pairs(),
             [("a".into(), String::new()), ("b".into(), "x & y".into())]

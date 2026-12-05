@@ -185,6 +185,9 @@ impl Report {
         if let Err(e) = lifecycle::read(dir) {
             self.bad(dir, e);
         }
+        if let Err(e) = tags::read_bucket(dir) {
+            self.bad(dir, e);
+        }
         let locks = dir.join(lock::LOCKS);
         if locks.try_exists()? {
             for path in entries(&locks)? {

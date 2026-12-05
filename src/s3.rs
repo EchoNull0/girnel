@@ -14,7 +14,7 @@ use crate::auth::{self, Credentials, Signed};
 use crate::body::{self, Expect, Payload};
 use crate::checksum::{Algorithm, Checksum};
 use crate::error::{Result, S3Error};
-use crate::store::{Data, Entry, MAX_OBJECT, PRIVATE, Precondition, Store, Versioning};
+use crate::store::{Data, Entry, MAX_OBJECT, PRIVATE, Precondition, Store, Tags, Versioning};
 use crate::util::{base64_decode, hex, http_date, iso8601, now_ms, percent_decode, uri_encode};
 use crate::xml::Xml;
 use std::io::{BufRead, Read};
@@ -382,6 +382,11 @@ impl Service {
                 self.require(bucket)?;
                 self.put_lifecycle(bucket, &read_small(payload()?)?)
             }
+            "PUT" if query.has("tagging") => {
+                query.only(&["tagging"])?;
+                self.require(bucket)?;
+                self.put_bucket_tags(bucket, &read_small(payload()?)?)
+            }
             "PUT" => {
                 query.only(&[])?;
                 // The only content is a region constraint, which has no effect.
@@ -405,6 +410,11 @@ impl Service {
             "DELETE" if query.has("lifecycle") => {
                 query.only(&["lifecycle"])?;
                 self.store.set_lifecycle(bucket, Vec::new())?;
+                Ok(Response::new(204))
+            }
+            "DELETE" if query.has("tagging") => {
+                query.only(&["tagging"])?;
+                self.store.set_bucket_tags(bucket, Tags::default())?;
                 Ok(Response::new(204))
             }
             "DELETE" => {
@@ -436,6 +446,10 @@ impl Service {
             "GET" if query.has("lifecycle") => {
                 query.only(&["lifecycle"])?;
                 self.get_lifecycle(bucket)
+            }
+            "GET" if query.has("tagging") => {
+                query.only(&["tagging"])?;
+                self.get_bucket_tags(bucket)
             }
             "GET" if query.has("versions") => self.list_versions(bucket, query),
             "GET" if query.has("uploads") => self.list_uploads(bucket, query),

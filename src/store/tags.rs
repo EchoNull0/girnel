@@ -10,6 +10,10 @@
 //!
 //! Lifecycle rules choose by tags, so a record that cannot be read stops the
 //! store from opening: guessing could expire an object.
+//!
+//! The tags of a bucket are one record, `bucket-tags`, in its directory. They
+//! are only kept and given back. A damaged one stops the store too, as other
+//! records do.
 
 use super::lock::{read_record, record};
 use super::*;
@@ -18,6 +22,8 @@ use super::*;
 const NOTE: &str = "girnel-tags";
 pub(super) const TAGS: &str = "tags";
 pub const MAX_TAGS: usize = 10;
+pub const MAX_BUCKET_TAGS: usize = 50;
+const BUCKET_TAGS: &str = "bucket-tags";
 const MAX_TAG_KEY: usize = 128;
 const MAX_TAG_VALUE: usize = 256;
 
@@ -30,9 +36,19 @@ pub fn invalid_tag(message: &str) -> S3Error {
 pub struct Tags(Vec<(String, String)>);
 
 impl Tags {
+    /// The tags of an object.
     pub fn new(pairs: Vec<(String, String)>) -> Result<Tags> {
-        if pairs.len() > MAX_TAGS {
-            return Err(invalid_tag("There can be at most 10 tags"));
+        Tags::at_most(MAX_TAGS, pairs)
+    }
+
+    /// The tags of a bucket, of which there can be more.
+    pub fn of_bucket(pairs: Vec<(String, String)>) -> Result<Tags> {
+        Tags::at_most(MAX_BUCKET_TAGS, pairs)
+    }
+
+    fn at_most(most: usize, pairs: Vec<(String, String)>) -> Result<Tags> {
+        if pairs.len() > most {
+            return Err(invalid_tag(&format!("There can be at most {most} tags")));
         }
         for (i, (key, value)) in pairs.iter().enumerate() {
             let length = key.chars().count();
@@ -83,6 +99,10 @@ impl Tags {
     }
 
     pub(super) fn decode(s: &str) -> Option<Tags> {
+        Tags::decode_at_most(MAX_TAGS, s)
+    }
+
+    fn decode_at_most(most: usize, s: &str) -> Option<Tags> {
         if s == "-" {
             return Some(Tags::default());
         }
@@ -93,7 +113,7 @@ impl Tags {
                 Some((unescape(k)?, unescape(v)?))
             })
             .collect::<Option<Vec<_>>>()?;
-        Tags::new(pairs).ok()
+        Tags::at_most(most, pairs).ok()
     }
 
     /// The tags noted in the metadata of an object file or upload; `None` if
@@ -123,6 +143,12 @@ fn decode_change(s: &str) -> Option<([u8; 32], Tags)> {
     Some((stamp, Tags::decode(tags)?))
 }
 
+/// The tags of the bucket in `dir`; empty if it has none.
+pub(super) fn read_bucket(dir: &Path) -> io::Result<Tags> {
+    let decode = |s: &str| Tags::decode_at_most(MAX_BUCKET_TAGS, s);
+    Ok(read_record(&dir.join(BUCKET_TAGS), decode)?.unwrap_or_default())
+}
+
 /// The record kept for the file `name` of the bucket in `dir`.
 pub(super) fn read_change(dir: &Path, name: &str) -> io::Result<Option<([u8; 32], Tags)>> {
     read_record(&dir.join(TAGS).join(name), decode_change)
@@ -141,6 +167,38 @@ pub(super) fn forget(dir: &Path, name: &str) {
 }
 
 impl Store {
+    /// The tags of a bucket; empty if it has none.
+    pub fn bucket_tags(&self, bucket: &str) -> Result<Tags> {
+        let buckets = self.lock();
+        let b = buckets.get(bucket).ok_or_else(S3Error::no_such_bucket)?;
+        Ok(b.tags.clone())
+    }
+
+    /// Replaces the tags of a bucket; with none, removes them.
+    pub fn set_bucket_tags(&self, bucket: &str, tags: Tags) -> Result<()> {
+        let staged = self.temp();
+        if !tags.is_empty() {
+            write_synced(&staged.0, record(&tags.encode()).as_bytes())?;
+        }
+        let dir = self.bucket_dir(bucket);
+        let mut buckets = self.lock();
+        let b = buckets
+            .get_mut(bucket)
+            .ok_or_else(S3Error::no_such_bucket)?;
+        if tags.is_empty() {
+            match fs::remove_file(dir.join(BUCKET_TAGS)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        } else {
+            fs::rename(&staged.0, dir.join(BUCKET_TAGS))?;
+        }
+        // In force from here on, whether or not the flush succeeds.
+        b.tags = tags;
+        sync_dir(&dir)?;
+        Ok(())
+    }
+
     /// The tags of a version, or without `id` of the current object, and the
     /// id of that version if the bucket is versioned.
     pub fn tags(
@@ -195,6 +253,40 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::tests::scratch;
+
+    #[test]
+    fn bucket_tags_are_kept() {
+        let dir = scratch("bucket-tags");
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        assert!(s.bucket_tags("bkt").unwrap().is_empty());
+        let many = |n| (0..n).map(|i| (format!("k{i}"), "v".to_string())).collect();
+        assert!(Tags::of_bucket(many(51)).is_err());
+        let tags = Tags::of_bucket(many(50)).unwrap();
+        s.set_bucket_tags("bkt", tags.clone()).unwrap();
+        drop(s);
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.bucket_tags("bkt").unwrap(), tags);
+        s.set_bucket_tags("bkt", Tags::default()).unwrap();
+        s.set_bucket_tags("bkt", Tags::default()).unwrap();
+        assert!(!dir.join("buckets/bkt").join(BUCKET_TAGS).exists());
+        s.set_bucket_tags("bkt", tags).unwrap();
+        drop(s);
+        let path = dir.join("buckets/bkt").join(BUCKET_TAGS);
+        let mut raw = fs::read(&path).unwrap();
+        raw[0] ^= 1;
+        fs::write(&path, raw).unwrap();
+        let report = crate::store::scrub(&dir, false).unwrap();
+        assert_eq!(report.damaged.len(), 1);
+        assert!(Store::open(&dir).is_err());
+        // Tags do not keep an empty bucket from going.
+        fs::remove_file(&path).unwrap();
+        let s = Store::open(&dir).unwrap();
+        s.set_bucket_tags("bkt", Tags::of_bucket(many(1)).unwrap())
+            .unwrap();
+        s.delete_bucket("bkt").unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn tags(pairs: &[(&str, &str)]) -> Tags {
         Tags::new(

@@ -12,6 +12,7 @@
 //! DIR/buckets/NAME/locks/       changed retentions and holds (see `lock`)
 //! DIR/buckets/NAME/lifecycle    lifecycle rules, if any (see `lifecycle`)
 //! DIR/buckets/NAME/tags/        changed tags (see `tags`)
+//! DIR/buckets/NAME/bucket-tags  tags of the bucket, if any
 //! ```
 //!
 //! An object file is the data followed by its metadata and a fixed footer, so
@@ -248,6 +249,7 @@ struct Bucket {
     lock: Option<LockConfig>,
     /// Empty if the bucket has no lifecycle.
     lifecycle: Vec<Rule>,
+    tags: Tags,
     objects: BTreeMap<String, Versions>,
 }
 
@@ -420,6 +422,7 @@ impl Store {
                 versioning,
                 lock: locked.then(LockConfig::default),
                 lifecycle: Vec::new(),
+                tags: Tags::default(),
                 objects: BTreeMap::new(),
             },
         );
@@ -648,6 +651,7 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         versioning,
         lock,
         lifecycle: lifecycle::read(dir)?,
+        tags: tags::read_bucket(dir)?,
         objects,
     })
 }

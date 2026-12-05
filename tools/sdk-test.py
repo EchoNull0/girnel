@@ -434,6 +434,17 @@ def tagging(s3, server):
                               **b, **k)
 
     odd = {"a b": "c+d&e=f", "한글": "<&>\"'", "empty": ""}
+    expect("NoSuchTagSet", s3.get_bucket_tagging, **b)
+    many = [{"Key": "k%02d" % n, "Value": "v"} for n in range(50)]
+    s3.put_bucket_tagging(Tagging={"TagSet": many}, **b)
+    assert s3.get_bucket_tagging(**b)["TagSet"] == many
+    expect("InvalidTag", s3.put_bucket_tagging,
+           Tagging={"TagSet": many + [{"Key": "more", "Value": ""}]}, **b)
+    s3.delete_bucket_tagging(**b)
+    expect("NoSuchTagSet", s3.get_bucket_tagging, **b)
+    kept = [{"Key": n, "Value": v} for n, v in sorted(odd.items())]
+    s3.put_bucket_tagging(Tagging={"TagSet": kept}, **b)
+    assert s3.get_bucket_tagging(**b)["TagSet"] == kept
     s3.put_object(Key="k", Body=b"x", Tagging=urllib.parse.urlencode(odd), **b)
     assert read(Key="k") == odd
     assert s3.head_object(Key="k", **b)["ResponseMetadata"]["HTTPHeaders"]["x-amz-tagging-count"] == "3"
@@ -480,6 +491,7 @@ def tagging(s3, server):
             assert {t["Key"]: t["Value"] for t in got} == tags, (key, got)
         got = s3.get_object_tagging(Key="v", VersionId=first, **b)["TagSet"]
         assert got == [{"Key": "n", "Value": "changed"}]
+        assert s3.get_bucket_tagging(**b)["TagSet"] == kept
         for page in s3.get_paginator("list_object_versions").paginate(**b):
             for v in page.get("Versions", []) + page.get("DeleteMarkers", []):
                 s3.delete_object(Key=v["Key"], VersionId=v["VersionId"], **b)
