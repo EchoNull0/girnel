@@ -338,7 +338,17 @@ pub fn scrub(root: &Path, live: bool, jobs: usize) -> io::Result<Report> {
         jobs,
         ..Report::default()
     };
+    let started = std::time::Instant::now();
+    let mut told = 0;
     for dir in entries(&root.join("buckets"))? {
+        // Progress on stderr once a bucket is done, for a scrub that goes on.
+        if started.elapsed().as_secs() >= told + 10 {
+            told = started.elapsed().as_secs();
+            eprintln!(
+                "girnel: scrub: {} objects, {} bytes checked, {told}s so far",
+                report.objects, report.bytes
+            );
+        }
         let name = dir.file_name().and_then(|n| n.to_str());
         if !name.is_some_and(valid_bucket_name) {
             report.bad(&dir, "not a bucket");
