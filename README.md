@@ -147,7 +147,10 @@ Known limits:
   answer waits to be sent, a client must take at least 64 KiB in every 5 minutes
   of what the system holds for it (Linux and macOS; elsewhere the wait is simply
   limited to 5 minutes), so one that stops reading is cut off after 5 to 10
-  minutes. Nothing else limits what one client can
+  minutes. The system only sees what the client's system has taken, in steps: in
+  16 minute runs over loopback on CI machines, a steady 2000 bytes a second was
+  kept on both, and 1000 bytes a second was kept on Linux but cut off after 5
+  minutes on macOS. Nothing else limits what one client can
   take up: one with the key, or with a presigned URL, that keeps every
   connection busy keeps everyone else out.
 - Up to 1024 connections may wait to be accepted, or as many as the system
