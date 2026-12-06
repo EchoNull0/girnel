@@ -50,8 +50,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const MAGIC: &[u8; 8] = b"GIRNEL02";
 const FOOTER: u64 = 4 + 32 + 8;
@@ -616,36 +616,8 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         );
         versioning = Versioning::Enabled;
     }
-    let mut objects: BTreeMap<String, Versions> = BTreeMap::new();
     let directory = dir.join("objects");
-    for file in fs::read_dir(&directory)? {
-        let path = file?.path();
-        let meta = File::open(&path).and_then(|mut f| read_meta(&mut f));
-        let meta = match meta {
-            Ok(meta) => meta,
-            // Left in place for the operator; never deleted here.
-            Err(e) => {
-                eprintln!("girnel: skipping {}: {e}", path.display());
-                continue;
-            }
-        };
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        match Version::from_file(name, &meta) {
-            Some(mut version) => {
-                if let Some(changed) = lock::read_change(dir, name)? {
-                    version.lock = changed;
-                }
-                if let Some((stamp, changed)) = tags::read_change(dir, name)?
-                    && stamp == version.stamp
-                {
-                    version.tags = changed;
-                    version.recorded = true;
-                }
-                objects.entry(meta.key).or_default().insert(version);
-            }
-            None => eprintln!("girnel: misplaced object file {}", path.display()),
-        }
-    }
+    let mut objects = load_objects(dir, &directory)?;
     for (key, versions) in &mut objects {
         // Left by a stop between making a `null` version and removing the one
         // it replaced.
@@ -675,6 +647,82 @@ fn load_bucket(dir: &Path) -> io::Result<Bucket> {
         cors: cors::read(dir)?,
         objects,
     })
+}
+
+/// How many object files are read at once at start. Reading them is mostly
+/// waiting for the disk, so more than there are processors.
+const LOADERS: usize = 16;
+
+/// Reads the object files in `directory` of the bucket in `dir`.
+fn load_objects(dir: &Path, directory: &Path) -> io::Result<BTreeMap<String, Versions>> {
+    let files = Mutex::new(fs::read_dir(directory)?);
+    let objects = Mutex::new(BTreeMap::<String, Versions>::new());
+    let failed = AtomicBool::new(false);
+    let load = || -> io::Result<()> {
+        let mut paths = Vec::with_capacity(BATCH);
+        let mut found = Vec::with_capacity(BATCH);
+        while !failed.load(Ordering::Relaxed) {
+            for file in held(&files).by_ref().take(BATCH) {
+                paths.push(file?.path());
+            }
+            if paths.is_empty() {
+                break;
+            }
+            for path in paths.drain(..) {
+                found.extend(load_object(dir, &path)?);
+            }
+            let mut objects = held(&objects);
+            for (key, version) in found.drain(..) {
+                objects.entry(key).or_default().insert(version);
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let loaders: Vec<_> = (0..LOADERS)
+            .map(|_| scope.spawn(|| load().inspect_err(|_| failed.store(true, Ordering::Relaxed))))
+            .collect();
+        loaders.into_iter().try_for_each(|loader| {
+            loader
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    })?;
+    Ok(objects.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Files a loader takes at a time.
+const BATCH: usize = 64;
+
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The version that one object file holds; `None` if it holds none.
+fn load_object(dir: &Path, path: &Path) -> io::Result<Option<(String, Version)>> {
+    let meta = match File::open(path).and_then(|mut f| read_meta(&mut f)) {
+        Ok(meta) => meta,
+        // Left in place for the operator; never deleted here.
+        Err(e) => {
+            eprintln!("girnel: skipping {}: {e}", path.display());
+            return Ok(None);
+        }
+    };
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some(mut version) = Version::from_file(name, &meta) else {
+        eprintln!("girnel: misplaced object file {}", path.display());
+        return Ok(None);
+    };
+    if let Some(changed) = lock::read_change(dir, name)? {
+        version.lock = changed;
+    }
+    if let Some((stamp, changed)) = tags::read_change(dir, name)?
+        && stamp == version.stamp
+    {
+        version.tags = changed;
+        version.recorded = true;
+    }
+    Ok(Some((meta.key, version)))
 }
 
 /// A file being written under `tmp/`.

@@ -172,6 +172,11 @@ impl Versions {
 
     pub(super) fn insert(&mut self, version: Version) {
         let at = self.0.partition_point(|v| v.order < version.order);
+        // Most keys only ever have one version, and a vector would make room
+        // for four.
+        if self.0.is_empty() {
+            self.0.reserve_exact(1);
+        }
         self.0.insert(at, version);
     }
 
@@ -705,6 +710,35 @@ mod tests {
         let mut data = Vec::new();
         file.take(meta.size).read_to_end(&mut data).unwrap();
         Ok(data)
+    }
+
+    #[test]
+    fn a_key_with_one_version_takes_room_for_one() {
+        let s = Store::open(&scratch("one-version")).unwrap();
+        s.create_bucket("bkt").unwrap();
+        put(&s, "k", b"data");
+        let held = |s: &Store| s.lock()["bkt"].objects["k"].0.capacity();
+        assert_eq!(held(&s), 1);
+        put(&s, "k", b"other");
+        assert_eq!(held(&s), 1);
+    }
+
+    #[test]
+    fn versions_of_many_keys_are_found_again() {
+        let dir = scratch("many-keys");
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        s.set_versioning("bkt", Versioning::Enabled).unwrap();
+        // Several batches of files, read side by side.
+        for round in 0..3 {
+            for key in 0..200 {
+                put(&s, &format!("k{key:03}"), format!("{round}").as_bytes());
+            }
+        }
+        let before = lines(&s, "", "", 1000);
+        assert_eq!(before.len(), 600);
+        drop(s);
+        assert_eq!(lines(&Store::open(&dir).unwrap(), "", "", 1000), before);
     }
 
     /// Every line of the listing of versions, read `max` at a time.

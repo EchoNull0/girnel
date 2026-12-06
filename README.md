@@ -167,7 +167,12 @@ Known limits:
 - Unfinished multipart uploads and old versions stay until they are deleted,
   unless a lifecycle rule says otherwise.
 - The on-disk format may still change without a migration.
-- One account, no TLS, the whole key index in memory.
+- One account, no TLS, the whole key index in memory. With a million objects,
+  one version each and keys of 12 bytes, that index took about 260 MiB on the
+  Mac of the [measurements](BENCHMARKS.md).
+- The server reads every object file before it listens. For those million that
+  took 21 and 39 seconds, soon after other runs over the same files; after a
+  restart of the machine it has not been measured.
 - When the disk is full, writes are refused and what was there stays readable and
   deletable. This is tested on a small ext4 file system on Linux; on macOS only with
   writes made to fail by a limit on file size.
@@ -211,6 +216,7 @@ test found this.
     python3 tools/shutdown-test.py target/release/girnel  # stops a busy server by signal; needs boto3
     python3 tools/soak-test.py target/release/girnel 30  # minutes of mixed work; memory, open files, leftovers; needs boto3
     python3 tools/slow-reader-test.py target/release/girnel 16  # which slow downloads last; needs boto3
+    python3 tools/scale-test.py target/release/girnel 100000  # start, listing and memory with many objects; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
 
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top

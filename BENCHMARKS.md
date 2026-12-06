@@ -88,6 +88,32 @@ ran once, in the same session.
 A single request at a time still pays one flush for its file and one for the
 directory. Linux is unchanged: there `fsync` is left to the file system.
 
+## Many objects
+
+2026-12-06, internal SSD. A million objects of 100 bytes in one bucket, one
+version each, keys of 12 bytes, written straight into the data directory by
+`tools/scale-test.py`. One machine, single runs.
+
+Two things changed after the first look. The index made room for four versions
+of every key, now for one. And the server read the object files one after
+another at start, now with 16 threads.
+
+| a million objects | before | after |
+|---|---|---|
+| until the server listens | 345 s, 297 s | 39 s, 21 s |
+| resident memory | 730 MiB | 257 MiB |
+
+The first time of "before" followed the writing of the files. The others were
+runs over the same data in turn: after, before, after. None followed a restart
+of the machine.
+
+With the changes, listing all of it with the AWS SDK for Python took 1000 pages
+and 40 s (median 38 ms a page, most of it likely the client reading XML);
+rolling it up into 1000 prefixes with a delimiter 5 ms; a single put afterwards
+12.6 ms at the median; and a scrub, which reads one file at a time, 423 s.
+With 100,000 objects, single gets and puts beside a full listing were no slower
+than without it.
+
 ## Open
 
 - Renames happen one at a time under one lock. A small program outside Girnel
@@ -98,5 +124,5 @@ directory. Linux is unchanged: there `fsync` is left to the file system.
   concurrent, 189 objects/s) found about 3.3 s of MD5 (needed for the ETag) and
   1.7 s of SHA-256 across all threads. Most other samples were threads waiting
   or in system calls. The `md-5` crate has no assembly for 64-bit ARM.
-- Not measured: Linux, a network between client and server, many objects,
-  listing, long runs, power loss.
+- Not measured: Linux, a network between client and server, long runs, power
+  loss, the start on many objects after a restart of the machine.
