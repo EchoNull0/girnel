@@ -12,6 +12,7 @@ use hyper::service::{HttpService, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::io::{self, BufRead, Read};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -35,9 +36,12 @@ const OTHER_FILES: u64 = 64;
 const BACKLOG: u32 = 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long an answer may wait for the client to take any of it. Generous,
-/// because a slow reader frees the send buffer only now and then.
+/// How long an answer may wait without the client taking enough of it.
 const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// What a client must have taken of what waits to be sent, in that time, for
+/// the wait to go on. A slow reader may take far more than this and the socket
+/// still not ask for more: the system wants a large part of its buffer free.
+const TAKEN_AT_LEAST: usize = 64 * 1024;
 /// How much of a body that nothing asked for is still taken, and for how long.
 const LEFTOVER_BYTES: u64 = 256 << 20;
 const LEFTOVER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -199,17 +203,58 @@ async fn serve_one<S>(
     }
 }
 
-/// A connection that fails when writing to it makes no progress for too long,
-/// so that a client that stops reading does not keep its place for ever.
+/// A stream that may tell how much the system holds of what was written to it
+/// and the other side has not yet taken.
+trait Unsent {
+    fn unsent(&self) -> Option<usize>;
+}
+
+impl Unsent for TcpStream {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn unsent(&self) -> Option<usize> {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: the descriptor is open as long as `self`, and the request
+        // writes one `int` to `bytes`.
+        let done = unsafe { libc::ioctl(self.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+        usize::try_from(bytes).ok().filter(|_| done == 0)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn unsent(&self) -> Option<usize> {
+        let mut bytes: libc::c_int = 0;
+        let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the descriptor is open as long as `self`, and `size` says how
+        // much room `bytes` has.
+        let done = unsafe {
+            libc::getsockopt(
+                self.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NWRITE,
+                (&raw mut bytes).cast(),
+                &raw mut size,
+            )
+        };
+        usize::try_from(bytes).ok().filter(|_| done == 0)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    fn unsent(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// A connection that fails when a write waits for too long while the other side
+/// takes next to nothing, so that a client that stops reading does not keep its
+/// place for ever.
 struct Impatient<S> {
     stream: S,
     patience: Duration,
-    /// Runs while a write is waiting.
-    waiting: Option<Pin<Box<Sleep>>>,
+    /// While a write is waiting: until when, and what was unsent at the start.
+    waiting: Option<(Pin<Box<Sleep>>, Option<usize>)>,
     activity: Arc<Activity>,
 }
 
-impl<S> Impatient<S> {
+impl<S: Unsent> Impatient<S> {
     fn new(stream: S, patience: Duration, activity: Arc<Activity>) -> Self {
         Impatient {
             stream,
@@ -224,18 +269,26 @@ impl<S> Impatient<S> {
             self.waiting = None;
             return done;
         }
-        let patience = self.patience;
-        let waiting = self
+        let (patience, stream) = (self.patience, &self.stream);
+        let (until, before) = self
             .waiting
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(patience)));
-        waiting
-            .as_mut()
-            .poll(cx)
-            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+            .get_or_insert_with(|| (Box::pin(tokio::time::sleep(patience)), stream.unsent()));
+        while until.as_mut().poll(cx).is_ready() {
+            // Nothing is added while the write waits, so what has gone from
+            // the unsent has been taken by the other side.
+            let now = stream.unsent();
+            match (*before, now) {
+                (Some(then), Some(now)) if then.saturating_sub(now) >= TAKEN_AT_LEAST => {}
+                _ => return Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
+            }
+            *before = now;
+            until.as_mut().reset(Instant::now() + patience);
+        }
+        Poll::Pending
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Impatient<S> {
+impl<S: AsyncRead + Unsent + Unpin> AsyncRead for Impatient<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -245,7 +298,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Impatient<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Impatient<S> {
+impl<S: AsyncWrite + Unsent + Unpin> AsyncWrite for Impatient<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -678,6 +731,7 @@ async fn accept(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -721,6 +775,68 @@ mod tests {
         activity.asked();
         activity.handled(false);
         assert!(activity.stranger_since().is_none());
+    }
+
+    impl Unsent for tokio::io::DuplexStream {
+        fn unsent(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    /// A stream that takes no more writes, with a set amount left unsent.
+    struct Full(Arc<AtomicUsize>);
+
+    impl Unsent for Full {
+        fn unsent(&self) -> Option<usize> {
+            Some(self.0.load(Ordering::Relaxed))
+        }
+    }
+
+    impl AsyncWrite for Full {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn writing_waits_while_what_is_unsent_is_being_taken() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let patience = Duration::from_secs(300);
+            let unsent = Arc::new(AtomicUsize::new(100 * TAKEN_AT_LEAST));
+            let activity = Arc::new(Activity::new());
+            let mut stream = Impatient::new(Full(unsent.clone()), patience, activity);
+            let taker = tokio::spawn(async move {
+                tokio::time::sleep(patience / 2).await;
+                for _ in 0..4 {
+                    unsent.fetch_sub(TAKEN_AT_LEAST, Ordering::Relaxed);
+                    tokio::time::sleep(patience).await;
+                }
+                // Too little to count.
+                unsent.fetch_sub(TAKEN_AT_LEAST - 1, Ordering::Relaxed);
+            });
+            let start = Instant::now();
+            let error = stream.write_all(&[0]).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(start.elapsed().as_secs(), 5 * patience.as_secs());
+            taker.await.unwrap();
+        });
     }
 
     #[test]

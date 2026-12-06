@@ -143,8 +143,11 @@ Known limits:
   leaving answers unread, stalling a refused upload or asking again and again.
   Under that pressure such a client may lose a refusal it had not read. Headers,
   and the fields of a form before its signature is checked, have 30 seconds to
-  arrive; a request body may not pause for more than 60 seconds, nor an answer
-  go untaken for more than 5 minutes. Nothing else limits what one client can
+  arrive; a request body may not pause for more than 60 seconds. While an
+  answer waits to be sent, a client must take at least 64 KiB in every 5 minutes
+  of what the system holds for it (Linux and macOS; elsewhere the wait is simply
+  limited to 5 minutes), so one that stops reading is cut off after 5 to 10
+  minutes. Nothing else limits what one client can
   take up: one with the key, or with a presigned URL, that keeps every
   connection busy keeps everyone else out.
 - Up to 1024 connections may wait to be accepted, or as many as the system
@@ -204,6 +207,7 @@ test found this.
     python3 tools/client-test.py target/release/girnel RCLONE RESTIC  # paths of the two programs
     python3 tools/shutdown-test.py target/release/girnel  # stops a busy server by signal; needs boto3
     python3 tools/soak-test.py target/release/girnel 30  # minutes of mixed work; memory, open files, leftovers; needs boto3
+    python3 tools/slow-reader-test.py target/release/girnel 16  # which slow downloads last; needs boto3
     python3 tools/s3tests.py 9100 build/s3-run -- target/release/girnel serve build/s3-data --listen 127.0.0.1:9100 --test-lifecycle-day 2
 
 The last of these runs [ceph/s3-tests](https://github.com/ceph/s3-tests); see the top

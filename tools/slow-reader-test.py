@@ -60,7 +60,7 @@ def read(sock, rate, ended, got):
 def main():
     binary = os.path.abspath(sys.argv[1])
     minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 12
-    rates = [int(a) for a in sys.argv[3:]] or [1000, 2000, 4000, 8000, 16000, 64000]
+    rates = [int(a) for a in sys.argv[3:]] or [0, 1000, 2000, 4000, 8000, 64000]
     data = tempfile.mkdtemp(prefix="girnel-slow-")
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

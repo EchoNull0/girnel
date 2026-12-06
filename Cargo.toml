@@ -22,5 +22,9 @@ sha1 = "0.10"
 sha2 = { version = "0.10", features = ["asm"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "io-util", "net", "time", "macros", "signal", "sync"] }
 
+[dev-dependencies]
+# For a clock that tests can run ahead.
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 [profile.release]
 debug = 1
