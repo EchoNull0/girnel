@@ -325,6 +325,8 @@ impl Store {
 
         let mut buckets = BTreeMap::new();
         let mut sequence = 0;
+        let started = std::time::Instant::now();
+        let mut slow = false;
         for dir in fs::read_dir(root.join("buckets"))? {
             let dir = dir?;
             let Ok(name) = dir.file_name().into_string() else {
@@ -337,7 +339,24 @@ impl Store {
             for versions in bucket.objects.values() {
                 sequence = sequence.max(versions.latest().map_or(0, |v| v.order.0));
             }
+            // A large store takes a while to read; say so, since nothing is
+            // accepted until it is done.
+            if started.elapsed().as_secs() >= 5 {
+                slow = true;
+                eprintln!(
+                    "girnel: loading: bucket {name} read ({} objects), {}s so far",
+                    bucket.objects.len(),
+                    started.elapsed().as_secs()
+                );
+            }
             buckets.insert(name, bucket);
+        }
+        if slow {
+            eprintln!(
+                "girnel: loaded {} buckets in {}s",
+                buckets.len(),
+                started.elapsed().as_secs()
+            );
         }
         Ok(Store {
             root: root.to_path_buf(),
