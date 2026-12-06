@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 const USAGE: &str = "usage: girnel serve DIR [--listen ADDRESS:PORT] [--test-lifecycle-day SECONDS]
                     [--test-fail-flush N]
-       girnel scrub DIR [--live]
+       girnel scrub DIR [--live] [--jobs N]
 
 Serves the S3 API for the data directory DIR (default address 127.0.0.1:9000).
 Credentials come from GIRNEL_ACCESS_KEY and GIRNEL_SECRET_KEY; without them they
@@ -32,7 +32,9 @@ drive had; the server then refuses changes until restarted. For tests only.
 scrub reads and checks everything stored in DIR, changing nothing. It exits
 with status 1 if it finds damage. It refuses a directory that a server is using
 unless --live is given; then the server goes on serving, and what it writes or
-removes during the scrub may or may not be checked.";
+removes during the scrub may or may not be checked. It reads 8 files at once, or
+one with --live so as to leave the disk to the server; --jobs sets the number
+(1 to 256). On a spinning disk, 1 may be faster.";
 
 fn random_hex(bytes: usize) -> io::Result<String> {
     let mut raw = vec![0; bytes];
@@ -153,8 +155,31 @@ fn signals() -> io::Result<mpsc::Receiver<()>> {
     Ok(receive)
 }
 
-fn scrub(dir: &Path, live: bool) -> ExitCode {
-    match girnel::store::scrub(dir, live) {
+/// How many files a scrub reads at once unless told otherwise.
+const SCRUB_JOBS: usize = 8;
+
+/// The options after `scrub DIR`; `None` if they are not understood.
+fn scrub_options(mut options: &[&str]) -> Option<(bool, usize)> {
+    let (mut live, mut jobs) = (false, None);
+    loop {
+        options = match options {
+            [] => break,
+            ["--live", rest @ ..] => {
+                live = true;
+                rest
+            }
+            ["--jobs", value, rest @ ..] => {
+                jobs = Some(value.parse().ok().filter(|n| (1..=256).contains(n))?);
+                rest
+            }
+            _ => return None,
+        };
+    }
+    Some((live, jobs.unwrap_or(if live { 1 } else { SCRUB_JOBS })))
+}
+
+fn scrub(dir: &Path, live: bool, jobs: usize) -> ExitCode {
+    match girnel::store::scrub(dir, live, jobs) {
         Ok(report) => {
             for (path, why) in &report.damaged {
                 println!("damaged: {}: {why}", path.display());
@@ -190,8 +215,12 @@ fn main() -> ExitCode {
         ExitCode::from(2)
     };
     let (dir, mut options) = match args[..] {
-        ["scrub", dir] => return scrub(Path::new(dir), false),
-        ["scrub", dir, "--live"] => return scrub(Path::new(dir), true),
+        ["scrub", dir, ref options @ ..] => {
+            return match scrub_options(options) {
+                Some((live, jobs)) => scrub(Path::new(dir), live, jobs),
+                None => usage(),
+            };
+        }
         ["serve", dir, ref options @ ..] => (dir, options),
         _ => return usage(),
     };

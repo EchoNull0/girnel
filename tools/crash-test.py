@@ -381,7 +381,9 @@ class LiveScrub:
 
     def run(self, binary, data, stop):
         while not stop.is_set() and self.error is None:
-            r = subprocess.run([binary, "scrub", data, "--live"], capture_output=True, text=True)
+            # Reading several files at once, as the server removes and replaces them.
+            jobs = ["--jobs", str(1 + self.runs % 4 * 5)]
+            r = subprocess.run([binary, "scrub", data, "--live", *jobs], capture_output=True, text=True)
             self.runs += 1
             if r.returncode != 0:
                 self.error = r.stdout + r.stderr

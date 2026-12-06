@@ -7,6 +7,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CHUNK: usize = 256 * 1024;
 
@@ -75,6 +76,8 @@ pub struct Report {
     pub damaged: Vec<(PathBuf, String)>,
     /// A server may be changing the directory.
     live: bool,
+    /// How many files are read at once.
+    jobs: usize,
 }
 
 /// How often a live scrub looks again at a name that was missing and is back.
@@ -126,6 +129,52 @@ impl Report {
         }
     }
 
+    /// Calls `check` on each of `paths`, up to `jobs` of them at once, and adds
+    /// up what they found, with the damage in the order of `paths`.
+    fn each(&mut self, paths: &[PathBuf], check: impl Fn(&mut Report, &Path) + Sync) {
+        let jobs = self.jobs.min(paths.len());
+        if jobs <= 1 {
+            for path in paths {
+                check(self, path);
+            }
+            return;
+        }
+        let live = self.live;
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut report = Report {
+                live,
+                ..Report::default()
+            };
+            let mut damaged = Vec::new();
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = paths.get(at) else {
+                    return (report, damaged);
+                };
+                check(&mut report, path);
+                damaged.extend(report.damaged.drain(..).map(|found| (at, found)));
+            }
+        };
+        let mut damaged = Vec::new();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..jobs).map(|_| scope.spawn(work)).collect();
+            for worker in workers {
+                let (report, found) = worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                self.objects += report.objects;
+                self.parts += report.parts;
+                self.bytes += report.bytes;
+                self.gone += report.gone;
+                damaged.extend(found);
+            }
+        });
+        damaged.sort_by_key(|(at, _)| *at);
+        self.damaged
+            .extend(damaged.into_iter().map(|(_, found)| found));
+    }
+
     /// Reads a whole object or part file.
     fn file(&mut self, path: &Path) -> Seen {
         let checked = self.present(path, |path| {
@@ -163,19 +212,7 @@ impl Report {
             Some(Err(e)) => self.bad(&created, e),
             None => self.required(dir, &created),
         }
-        for path in entries(&dir.join("objects"))? {
-            let seen = self.file(&path);
-            self.objects += u64::from(!matches!(seen, Seen::Gone));
-            if let Seen::Sound(meta) = seen
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| Version::from_file(n, &meta))
-                    .is_none()
-            {
-                self.bad(&path, "the file name does not belong to its key");
-            }
-        }
+        self.each(&entries(&dir.join("objects"))?, Report::object);
         if let Err(e) = Versioning::read(dir) {
             self.bad(dir, e);
         }
@@ -237,19 +274,34 @@ impl Report {
                 None
             }
         };
-        for path in entries(upload)? {
-            if path == info {
-                continue;
-            }
-            let seen = self.file(&path);
-            self.parts += u64::from(!matches!(seen, Seen::Gone));
-            if let Seen::Sound(meta) = seen
-                && key.as_ref().is_some_and(|k| *k != meta.key)
-            {
-                self.bad(&path, "the part belongs to another key");
-            }
-        }
+        let mut parts = entries(upload)?;
+        parts.retain(|path| *path != info);
+        self.each(&parts, |report, path| report.part(path, key.as_deref()));
         Ok(())
+    }
+
+    fn object(&mut self, path: &Path) {
+        let seen = self.file(path);
+        self.objects += u64::from(!matches!(seen, Seen::Gone));
+        if let Seen::Sound(meta) = seen
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| Version::from_file(n, &meta))
+                .is_none()
+        {
+            self.bad(path, "the file name does not belong to its key");
+        }
+    }
+
+    fn part(&mut self, path: &Path, key: Option<&str>) {
+        let seen = self.file(path);
+        self.parts += u64::from(!matches!(seen, Seen::Gone));
+        if let Seen::Sound(meta) = seen
+            && key.is_some_and(|k| k != meta.key)
+        {
+            self.bad(path, "the part belongs to another key");
+        }
     }
 }
 
@@ -270,8 +322,9 @@ fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
 /// Reads every stored byte under the data directory `root` and checks it.
 /// Changes nothing. Fails if a server is using the directory, unless `live`:
 /// then a server may go on changing it, and what is written or removed during
-/// the scrub may or may not be checked.
-pub fn scrub(root: &Path, live: bool) -> io::Result<Report> {
+/// the scrub may or may not be checked. Up to `jobs` object or part files are
+/// read at once.
+pub fn scrub(root: &Path, live: bool, jobs: usize) -> io::Result<Report> {
     let lock = OpenOptions::new()
         .read(true)
         .open(root.join("lock"))
@@ -282,6 +335,7 @@ pub fn scrub(root: &Path, live: bool) -> io::Result<Report> {
     }
     let mut report = Report {
         live,
+        jobs,
         ..Report::default()
     };
     for dir in entries(&root.join("buckets"))? {
@@ -340,7 +394,7 @@ mod tests {
     fn damaged_data_is_found() {
         let dir = std::env::temp_dir().join(format!("girnel-test-{}-scrub", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        assert!(scrub(&dir, false).is_err());
+        assert!(scrub(&dir, false, 4).is_err());
         assert!(!dir.exists(), "a scrub creates nothing");
         let s = Store::open(&dir).unwrap();
         s.create_bucket("bkt").unwrap();
@@ -358,10 +412,13 @@ mod tests {
             .unwrap();
         let mut p = Payload::new(&b"part"[..], Mode::Plain(None), Expect::default());
         s.put_part("bkt", "up", &id, 1, &mut p).unwrap();
-        assert!(scrub(&dir, false).is_err(), "not while the store is open");
+        assert!(
+            scrub(&dir, false, 4).is_err(),
+            "not while the store is open"
+        );
         drop(s);
 
-        let report = scrub(&dir, false).unwrap();
+        let report = scrub(&dir, false, 4).unwrap();
         assert_eq!((report.objects, report.parts, report.bytes), (2, 1, 14));
         assert!(report.damaged.is_empty(), "{:?}", report.damaged);
 
@@ -369,7 +426,7 @@ mod tests {
         let part = dir.join("buckets/bkt/uploads").join(&id).join("part-00001");
         flip(&object, 9);
         flip(&part, 0);
-        let report = scrub(&dir, false).unwrap();
+        let report = scrub(&dir, false, 4).unwrap();
         let found: Vec<_> = report.damaged.iter().map(|d| &d.0).collect();
         assert_eq!(found, [&object, &part]);
 
@@ -401,6 +458,49 @@ mod tests {
     }
 
     #[test]
+    fn reading_at_once_finds_the_same_in_the_same_order() {
+        let dir = std::env::temp_dir().join(format!("girnel-test-{}-jobs", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = Store::open(&dir).unwrap();
+        s.create_bucket("bkt").unwrap();
+        let id = s
+            .create_upload(
+                "bkt",
+                "up",
+                Vec::new(),
+                Tags::default(),
+                None,
+                ObjectLock::default(),
+            )
+            .unwrap();
+        for n in 1..=20 {
+            put(&s, &format!("k{n}"), b"0123456789");
+            let mut p = Payload::new(&b"part"[..], Mode::Plain(None), Expect::default());
+            s.put_part("bkt", "up", &id, n, &mut p).unwrap();
+        }
+        drop(s);
+        let objects = entries(&dir.join("buckets/bkt/objects")).unwrap();
+        let upload = dir.join("buckets/bkt/uploads").join(&id);
+        let mut broken: Vec<_> = objects.iter().step_by(3).cloned().collect();
+        broken.extend(
+            (1..=20)
+                .step_by(4)
+                .map(|n| upload.join(format!("part-{n:05}"))),
+        );
+        for path in &broken {
+            flip(path, 0);
+        }
+        for jobs in [1, 3, 64] {
+            let report = scrub(&dir, false, jobs).unwrap();
+            let found: Vec<_> = report.damaged.iter().map(|d| d.0.clone()).collect();
+            assert_eq!(found, broken, "{jobs} jobs");
+            assert_eq!((report.objects, report.parts), (20, 20));
+            assert_eq!(report.bytes, (20 - 7) * 10 + (20 - 5) * 4);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_live_scrub_forgives_only_what_is_gone() {
         let dir = std::env::temp_dir().join(format!("girnel-test-{}-live", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -421,11 +521,11 @@ mod tests {
         fs::remove_file(&dangling).unwrap();
         // So is a missing file in a bucket that is still there.
         fs::remove_file(dir.join("buckets/bkt/created")).unwrap();
-        let found = scrub(&dir, true).unwrap();
+        let found = scrub(&dir, true, 4).unwrap();
         assert_eq!((found.objects, found.damaged.len()), (1, 1));
         let upload = dir.join("buckets/bkt/uploads/left");
         fs::create_dir_all(&upload).unwrap();
-        assert_eq!(scrub(&dir, true).unwrap().damaged.len(), 2);
+        assert_eq!(scrub(&dir, true, 4).unwrap().damaged.len(), 2);
         drop(s);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -476,7 +576,7 @@ mod tests {
             let started = std::time::Instant::now();
             let (mut scrubs, mut gone, mut found) = (0, 0, Vec::new());
             while found.is_empty() && started.elapsed() < std::time::Duration::from_secs(3) {
-                let report = scrub(&dir, true).unwrap();
+                let report = scrub(&dir, true, 4).unwrap();
                 scrubs += 1;
                 gone += report.gone;
                 found = report.damaged;

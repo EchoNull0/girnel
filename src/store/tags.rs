@@ -276,7 +276,7 @@ mod tests {
         let mut raw = fs::read(&path).unwrap();
         raw[0] ^= 1;
         fs::write(&path, raw).unwrap();
-        let report = crate::store::scrub(&dir, false).unwrap();
+        let report = crate::store::scrub(&dir, false, 4).unwrap();
         assert_eq!(report.damaged.len(), 1);
         assert!(Store::open(&dir).is_err());
         // Tags do not keep an empty bucket from going.
@@ -351,14 +351,22 @@ mod tests {
         let (meta, ..) = s.get("bkt", "changed", None).unwrap();
         assert_eq!(Tags::of(&meta), Some(later));
         drop(s);
-        assert!(crate::store::scrub(&dir, false).unwrap().damaged.is_empty());
+        assert!(
+            crate::store::scrub(&dir, false, 4)
+                .unwrap()
+                .damaged
+                .is_empty()
+        );
 
         // A damaged record is not guessed around.
         let mut raw = fs::read(&stale).unwrap();
         raw[0] ^= 1;
         fs::write(&stale, raw).unwrap();
         assert!(Store::open(&dir).is_err());
-        assert_eq!(crate::store::scrub(&dir, false).unwrap().damaged.len(), 1);
+        assert_eq!(
+            crate::store::scrub(&dir, false, 4).unwrap().damaged.len(),
+            1
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

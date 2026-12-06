@@ -70,7 +70,8 @@ TLS proxy in front.
   delivered as a complete answer: objects up to 1 MiB give an error, larger ones
   are cut off before the end.
 - `girnel scrub ./data` reads and checks every stored byte, changing nothing.
-  With `--live` it does so beside a running server.
+  With `--live` it does so beside a running server. It reads 8 files at once
+  (1 with `--live`, to leave the disk to the server); `--jobs N` sets that.
 
 Not yet: MFA delete, ACLs, policies, storage classes (and so
 lifecycle transitions), encryption, Signature

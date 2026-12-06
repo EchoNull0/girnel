@@ -187,7 +187,10 @@ mod tests {
         let mut raw = fs::read(&path).unwrap();
         raw[0] ^= 1;
         fs::write(&path, raw).unwrap();
-        assert_eq!(crate::store::scrub(&dir, false).unwrap().damaged.len(), 1);
+        assert_eq!(
+            crate::store::scrub(&dir, false, 4).unwrap().damaged.len(),
+            1
+        );
         assert!(Store::open(&dir).is_err());
         fs::remove_file(&path).unwrap();
         let s = Store::open(&dir).unwrap();
